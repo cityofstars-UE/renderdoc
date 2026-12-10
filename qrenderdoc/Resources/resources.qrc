@@ -20,6 +20,7 @@
     </qresource>
     <qresource prefix="/">
         <file>logo.svg</file>
+        <file>ApplyBreadUpdate.ps1</file>
         <file>topologies/topo_linelist.svg</file>
         <file>topologies/topo_linelist_adj.svg</file>
         <file>topologies/topo_linestrip.svg</file>
@@ -172,5 +173,9 @@
         <file>zoom@2x.png</file>
         <file>bookmark_blue.png</file>
         <file>bookmark_blue@2x.png</file>
+    </qresource>
+    <qresource prefix="/translations">
+        <file alias="qt_zh_CN.qm">../Translations/qt_zh_CN.qm</file>
+        <file alias="qrenderdoc_zh_CN.qm">../Translations/qrenderdoc_zh_CN.qm</file>
     </qresource>
 </RCC>

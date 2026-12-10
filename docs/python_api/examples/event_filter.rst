@@ -16,7 +16,7 @@ In this example, we unconditionally unregister the filter first to ensure that t
 
 .. highlight:: python
 .. code:: python
-    
+
     pyrenderdoc.GetEventBrowser().UnregisterEventFilterFunction("prime")
     pyrenderdoc.GetEventBrowser().RegisterEventFilterFunction(
         "prime",
@@ -39,7 +39,7 @@ Our extremely useful filter function just checks to see if the EID is prime or n
 
 .. highlight:: python
 .. code:: python
-    
+
     # prime numbers have exactly 2 integer factors.
     # note the // operator in python does integer-division
     def isprime(n):
@@ -73,7 +73,7 @@ In our case we simply look for the string 'error' and disallow that.
 
 .. highlight:: python
 .. code:: python
-   
+
     def parser_func(ctx: qrenderdoc.CaptureContext, filter: str, params: str):
         if "error" in params:
             return f"You shouldn't put 'error' in ${filter}()"
@@ -81,7 +81,7 @@ In our case we simply look for the string 'error' and disallow that.
 
 .. figure:: ../../imgs/python/FilterError.png
 
-    The parser showing an error for our filter 
+    The parser showing an error for our filter
 
 Auto-complete
 -------------
@@ -94,7 +94,7 @@ In our example we just return a fixed set of strings, including an error string 
 
 .. highlight:: python
 .. code:: python
-        
+
     def completer_func(ctx: qrenderdoc.CaptureContext, filter: str, params: str):
         return ["foo", "bar", "error"]
 

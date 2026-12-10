@@ -211,7 +211,7 @@ PythonShell::PythonShell(ICaptureContext &ctx, QWidget *parent)
     m_FindResults->usePopUp(SC_POPUP_NEVER);
     m_FindResults->setWrapMode(SC_WRAP_WORD);
     m_FindResults->setReadOnly(true);
-    m_FindResults->setWindowTitle(lit("Find Results"));
+    m_FindResults->setWindowTitle(tr("Find Results"));
   }
 
   m_FindReplace->setFindIndicator(2);
@@ -379,7 +379,8 @@ PythonShell::PythonShell(ICaptureContext &ctx, QWidget *parent)
   QObject::connect(m_Watcher, &QFileSystemWatcher::directoryChanged, this,
                    &PythonShell::updateExtensionProjects);
 
-  QObject::connect(PythonContext::GetExtensionContext(), &PythonContext::extensionsUpdated, [this]() {
+  QTimer *pyStatusTimer = new QTimer(this);
+  QObject::connect(pyStatusTimer, &QTimer::timeout, [this]() {
     QList<QString> curModExts;
 
     for(const ExtensionMetadata &m : m_Ctx.Extensions().GetInstalledExtensions())
@@ -397,10 +398,7 @@ PythonShell::PythonShell(ICaptureContext &ctx, QWidget *parent)
       updateExtensionProjects();
       m_ModifiedExtensions = curModExts;
     }
-  });
 
-  QTimer *pyStatusTimer = new QTimer(this);
-  QObject::connect(pyStatusTimer, &QTimer::timeout, [this]() {
     bool hasDebugger = PythonContext::IsDebuggerConnected();
 
     if(m_DebuggerAttached != hasDebugger)
@@ -422,27 +420,42 @@ PythonShell::PythonShell(ICaptureContext &ctx, QWidget *parent)
 
   ui->projectExplorer->beginUpdate();
 
-  m_Examples = new RDTreeWidgetItem({lit("Examples")});
+  m_Examples = new RDTreeWidgetItem({tr("Examples")});
   m_Examples->setData(0, Qt::UserRole + 1, m_Examples->text(0));
   m_Examples->setSelectable(false);
   m_Examples->setBold(true);
   m_Examples->setIcon(0, Icons::help());
 
   const QPair<QString, QString> examples[] = {
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Tutorial: First Steps with Python"), lit(":/py/tutorial/first_steps.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Tutorial: UI extensions"), lit(":/py/tutorial/ui_extensions.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Show buffer with format"), lit(":/py/examples/show_buffer.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Show and save a texture"), lit(":/py/examples/show_texture.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Iterating over Actions"), lit(":/py/examples/iter_actions.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Pipeline State"), lit(":/py/examples/pipe_state.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Shader Reflection"), lit(":/py/examples/shader_refl.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Resource Usage"), lit(":/py/examples/resource_usage.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Memory bindings"), lit(":/py/examples/mem_binds.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Pixel History & Shader Debug"), lit(":/py/examples/history_debug.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Mesh Output"), lit(":/py/examples/mesh_output.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Advanced Buffers"), lit(":/py/examples/advanced_buffers.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Launching an application"), lit(":/py/examples/exe_launching.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Custom event filter"), lit(":/py/examples/event_filter.py")},
+      // i18n-ignore: Qt resource path for the example script.
       {tr("Mini-Qt UI"), lit(":/py/examples/miniqt_ui.py")},
   };
 
@@ -459,13 +472,13 @@ PythonShell::PythonShell(ICaptureContext &ctx, QWidget *parent)
     m_Examples->addChild(ex);
   }
 
-  m_UIExtensions = new RDTreeWidgetItem({lit("UI Extensions")});
+  m_UIExtensions = new RDTreeWidgetItem({tr("UI Extensions")});
   m_UIExtensions->setData(0, Qt::UserRole + 1, m_UIExtensions->text(0));
   m_UIExtensions->setSelectable(false);
   m_UIExtensions->setBold(true);
   m_UIExtensions->setIcon(0, Icons::plugin());
 
-  m_RecentFiles = new RDTreeWidgetItem({lit("Recent files")});
+  m_RecentFiles = new RDTreeWidgetItem({tr("Recent files")});
   m_RecentFiles->setData(0, Qt::UserRole + 1, m_UIExtensions->text(0));
   m_RecentFiles->setSelectable(false);
   m_RecentFiles->setBold(true);
@@ -568,6 +581,7 @@ PythonShell::~PythonShell()
   m_Ctx.GetMainWindow()->UnregisterShortcut("CTRL+S", this);
 
   // on a clean shutdown, remove the unsaved temp file
+  // i18n-ignore: File extension, package identifier, or filesystem path.
   QString unsavedFile = interactiveContext->GetTempFilename(lit("script.py"));
 
   if(!unsavedFile.isEmpty() && QFile::exists(unsavedFile))
@@ -774,7 +788,9 @@ void PythonShell::addExtensionDirItems(RDTreeWidgetItem *root, QDir dir)
     QFileInfo fileInfo(path);
 
     // only show .py files, .md files (for README.md) and the extension.json
+    // i18n-ignore: File extension, package identifier, or filesystem path.
     if(fileInfo.isFile() && fileInfo.suffix().toLower() != lit("py") &&
+       // i18n-ignore: File extension, package identifier, or filesystem path.
        fileInfo.suffix().toLower() != lit("md") && child.toLower() != lit("extension.json"))
       continue;
 
@@ -783,7 +799,9 @@ void PythonShell::addExtensionDirItems(RDTreeWidgetItem *root, QDir dir)
     if(fileInfo.isDir())
     {
       // ignore some directories
+      // i18n-ignore: File extension, package identifier, or filesystem path.
       if(child.toLower() == lit("__pycache__") || child.toLower() == lit(".git") ||
+         // i18n-ignore: File extension, package identifier, or filesystem path.
          child.toLower() == lit(".vscode"))
         continue;
 
@@ -814,6 +832,7 @@ EditorWrapper *PythonShell::curEditor()
 EditorWrapper *PythonShell::makeEditor(rdcstr filename, rdcstr text)
 {
   EditorWrapper *editor = new EditorWrapper(this);
+  // i18n-ignore: Widget identifier used by Qt.
   editor->setObjectName(lit("scriptEditor"));
 
   ScintillaEdit *sc = editor->scintilla();
@@ -851,11 +870,13 @@ EditorWrapper *PythonShell::makeEditor(rdcstr filename, rdcstr text)
 
   if(!filename.isEmpty())
     suffix = QFileInfo(filename).suffix().toLower();
+  // i18n-ignore: File extension, package identifier, or filesystem path.
   if(suffix == lit("md"))
   {
     ConfigureSyntax(sc, SCLEX_NULL);
     sc->setWrapMode(SC_WRAP_WORD);
   }
+  // i18n-ignore: File extension, package identifier, or filesystem path.
   else if(suffix.toLower() == lit("json"))
   {
     ConfigureSyntax(sc, SCLEX_JSON);
@@ -1051,8 +1072,6 @@ void PythonShell::updateNonDebugWarning()
         edit->setWarning(
             tr("External debugger will not work for unsaved files. "
                "Save script to disk to allow debugging."));
-      else
-        edit->setWarning(QString());
     }
     else
     {
@@ -1105,6 +1124,7 @@ void PythonShell::updateRecentFiles(bool added)
 
   m_RecentFiles->clear();
 
+  // i18n-ignore: File extension, package identifier, or filesystem path.
   QString unsavedFile = interactiveContext->GetTempFilename(lit("script.py"));
 
   if(!unsavedFile.isEmpty() && QFile::exists(unsavedFile) && !m_IgnoreRecovered)
@@ -1186,6 +1206,7 @@ QVariant PythonShell::persistData()
   QVariantList expansionList;
   for(uint x : expansion)
     expansionList.append(x);
+  // i18n-ignore: Persistent layout setting key.
   state[lit("projectExplorerExpansion")] = expansionList;
 
   return state;
@@ -1200,6 +1221,7 @@ void PythonShell::setPersistData(const QVariant &persistData)
   ui->projectExplorer->collapseAll();
 
   RDTreeViewExpansionState expansion;
+  // i18n-ignore: Persistent layout setting key.
   for(QVariant x : state[lit("projectExplorerExpansion")].toList())
     expansion.insert(x.toUInt());
   ui->projectExplorer->applyExpansion(expansion, 0);
@@ -1245,6 +1267,7 @@ bool PythonShell::LoadScriptFromFilename(rdcstr filename)
 
       ui->saveScript->setEnabled(true);
 
+      // i18n-ignore: File extension, package identifier, or filesystem path.
       QString unsavedFile = interactiveContext->GetTempFilename(lit("script.py"));
       if(QString(filename) != unsavedFile)
         addRecentFile(filename);
@@ -1354,6 +1377,7 @@ void PythonShell::RunScript()
   {
     // write the script as a temporary file, so if we crash it will be recoverable.
     // this only applies if editor is an unsaved file
+    // i18n-ignore: File extension, package identifier, or filesystem path.
     QString unsavedFile = context->GetTempFilename(lit("script.py"));
     QFile f(unsavedFile);
     f.open(QFile::Truncate | QFile::WriteOnly);
@@ -1378,6 +1402,7 @@ void PythonShell::RunScript()
       runningScriptEditor = NULL;
       enableButtons(true);
 
+      // i18n-ignore: File extension, package identifier, or filesystem path.
       QString unsavedFile = context->GetTempFilename(lit("script.py"));
       QFile::remove(unsavedFile);
     });
@@ -1690,6 +1715,7 @@ void PythonShell::on_projectExplorer_itemActivated(RDTreeWidgetItem *item, int c
 
     editorTab_Changed(-1);
 
+    // i18n-ignore: File extension, package identifier, or filesystem path.
     QString unsavedFile = interactiveContext->GetTempFilename(lit("script.py"));
     if(filename == unsavedFile)
     {
@@ -1937,9 +1963,6 @@ void PythonShell::projectExplorer_contextMenu(const QPoint &pos)
   QAction createExtension(tr("Create &New Extension"), this);
   createExtension.setIcon(Icons::plugin_add());
 
-  QAction refreshExtensionList(tr("&Refresh Extension List"), this);
-  refreshExtensionList.setIcon(Icons::update());
-
   QObject::connect(&expandAll, &QAction::triggered,
                    [this, item]() { ui->projectExplorer->expandAllItems(item); });
 
@@ -2026,11 +2049,8 @@ void PythonShell::projectExplorer_contextMenu(const QPoint &pos)
     contextMenu.addSeparator();
 
     contextMenu.addAction(&createExtension);
-    contextMenu.addAction(&refreshExtensionList);
 
     QObject::connect(&createExtension, &QAction::triggered, [this]() { createExtension_clicked(); });
-    QObject::connect(&refreshExtensionList, &QAction::triggered,
-                     [this]() { updateExtensionProjects(); });
   }
 
   RDDialog::show(&contextMenu, ui->projectExplorer->viewport()->mapToGlobal(pos));
@@ -2070,6 +2090,7 @@ void PythonShell::createExtension_clicked()
       return;
     }
 
+    // i18n-ignore: File extension, package identifier, or filesystem path.
     if(extName.startsWith(lit("renderdoc.")))
     {
       RDDialog::critical(&dialog, tr("Invalid extension name"),
@@ -2180,12 +2201,14 @@ void PythonShell::createExtension_clicked()
                            .arg(extName);
 
     {
+      // i18n-ignore: File extension, package identifier, or filesystem path.
       QFile ext(dir.absoluteFilePath(lit("extension.json")));
       if(ext.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
       {
         ext.write(metadata.toUtf8());
       }
 
+      // i18n-ignore: File extension, package identifier, or filesystem path.
       QFile init(dir.absoluteFilePath(lit("__init__.py")));
       if(init.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
       {
@@ -2206,6 +2229,7 @@ def unregister():
 
     updateExtensionProjects();
 
+    // i18n-ignore: File extension, package identifier, or filesystem path.
     LoadScriptFromFilename(dir.absoluteFilePath(lit("__init__.py")));
 
     m_Editors.back()->setUIExtension(true);

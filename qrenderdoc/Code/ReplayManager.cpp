@@ -30,6 +30,29 @@
 #include "CaptureContext.h"
 #include "QRDUtils.h"
 
+namespace
+{
+// i18n-ignore: non-user-facing ReplayLab replay-queue tag prefix.
+const QString replayLabBackgroundTagPrefix = lit("ReplayLab.background.");
+// i18n-ignore: non-user-facing CaptureContext tag for a real selected/effective EID change.
+const QString userReplayContextTag = lit("replaySetEvent");
+// i18n-ignore: non-user-facing CaptureContext tag for coalesced interactive scrub previews.
+const QString interactiveReplayContextTag = lit("replayInteractiveEvent");
+// i18n-ignore: non-user-facing CaptureContext tag for coalesced interactive scrub commits.
+const QString interactiveReplayCommitTag = lit("replayInteractiveCommit");
+
+bool IsReplayLabBackgroundInvoke(const QString &tag)
+{
+  return tag.startsWith(replayLabBackgroundTagPrefix);
+}
+
+bool IsUserReplayContextInvoke(const QString &tag)
+{
+  return tag == userReplayContextTag || tag == interactiveReplayContextTag ||
+         tag == interactiveReplayCommitTag;
+}
+}    // namespace
+
 ReplayManager::ReplayManager()
 {
   m_Running = false;
@@ -257,29 +280,68 @@ void ReplayManager::AsyncInvoke(ReplayManager::ReplayInvokeCallback m, rdcstr ta
   QString qtag;
 
   if(!tag.empty())
-  {
     qtag = tag;
-
-    QMutexLocker autolock(&m_RenderLock);
-    for(int i = 0; i < m_RenderQueue.count();)
-    {
-      if(m_RenderQueue[i]->tag == qtag)
-      {
-        InvokeHandle *cmd = m_RenderQueue.takeAt(i);
-        if(cmd->selfdelete)
-          delete cmd;
-      }
-      else
-      {
-        i++;
-      }
-    }
-  }
 
   InvokeHandle *cmd = new InvokeHandle(m, qtag);
   cmd->selfdelete = true;
 
+  // Remove the old tagged request and insert this one under the same lock. Without this atomic
+  // replacement, two producer threads can both finish their removal pass and then enqueue stale
+  // work after the newer request.
+  PushInvoke(cmd, !qtag.isEmpty());
+}
+
+bool ReplayManager::HasPendingForegroundInvoke()
+{
+  QMutexLocker autolock(&m_RenderLock);
+
+  if(m_UserReplayContextInFlight)
+    return true;
+
+  for(InvokeHandle *cmd : m_RenderQueue)
+  {
+    // Ordinary qrenderdoc viewer/maintenance work is foreground for queue
+    // ordering, but it does not make capture-bound evidence stale. Only a
+    // pending selected/effective EID transition is a user-context preemption.
+    if(cmd != NULL && IsUserReplayContextInvoke(cmd->tag))
+      return true;
+  }
+
+  return false;
+}
+
+uint64_t ReplayManager::GetForegroundInvokeGeneration()
+{
+  QMutexLocker autolock(&m_RenderLock);
+  return m_ForegroundInvokeGeneration;
+}
+
+bool ReplayManager::HasPendingNonBackgroundInvoke()
+{
+  QMutexLocker autolock(&m_RenderLock);
+  for(InvokeHandle *cmd : m_RenderQueue)
+    if(cmd && !IsReplayLabBackgroundInvoke(cmd->tag))
+      return true;
+  return false;
+}
+
+void ReplayManager::BlockInvokeTagged(const rdcstr &tag, ReplayInvokeCallback m)
+{
+  if(IsRunning() && m_Thread->isCurrentThread())
+  {
+    m(m_Renderer);
+    return;
+  }
+
+  InvokeHandle *cmd = new InvokeHandle(m, tag);
+
   PushInvoke(cmd);
+
+  void *ctx = PythonContext::PausePythonThreading();
+  cmd->processed.acquire();
+  PythonContext::ResumePythonThreading(ctx);
+
+  delete cmd;
 }
 
 void ReplayManager::BlockInvoke(ReplayManager::ReplayInvokeCallback m)
@@ -303,37 +365,6 @@ void ReplayManager::BlockInvoke(ReplayManager::ReplayInvokeCallback m)
   delete cmd;
 }
 
-bool ReplayManager::AccessInvoke(std::function<void(ICaptureAccess *)> callback, bool blocking,
-                                 bool forceReplay, rdcstr tag)
-{
-  if(!GetCaptureAccess())
-    return false;
-
-  // some long running processes may be better to put on the replay thread even when local, so
-  // that we can keep the UI thread unblocked
-  if(CurrentRemote().IsConnected() || forceReplay)
-  {
-    if(!IsRunning())
-    {
-      // if the replay thread isn't running, we won't be able to invoke so just treat this as-if
-      // it's a local capture and block
-      callback(GetCaptureAccess());
-      return true;
-    }
-
-    if(blocking)
-      BlockInvoke([this, callback](IReplayController *) { callback(GetCaptureAccess()); });
-    else
-      AsyncInvoke([this, callback](IReplayController *) { callback(GetCaptureAccess()); }, tag);
-  }
-  else
-  {
-    callback(GetCaptureAccess());
-  }
-
-  return true;
-}
-
 void ReplayManager::CancelReplayLoop()
 {
   m_Renderer->CancelReplayLoop();
@@ -352,9 +383,26 @@ void ReplayManager::CloseThread()
 
   void *ctx = PythonContext::PausePythonThreading();
 
-  // wait for the thread to close and clean up
-  while(m_Thread->isRunning())
+  // Give normal renderer shutdown a bounded grace period. If a driver call is stuck we must not
+  // terminate the replay thread or destroy its resources underneath it, but we also must not burn a
+  // CPU core polling isRunning(). After reporting actionable state, wait in the OS instead.
+  const unsigned long shutdownGracePeriodMS = 5000;
+  if(!m_Thread->wait(shutdownGracePeriodMS))
   {
+    int queuedCommands = 0;
+    {
+      QMutexLocker lock(&m_RenderLock);
+      queuedCommands = m_RenderQueue.count();
+    }
+
+    qCritical() << "ReplayManager shutdown exceeded" << shutdownGracePeriodMS
+                << "ms; waiting for replay cleanup to complete safely. Current command:"
+                << GetCurrentProcessingTag() << "elapsed seconds:" << GetCurrentProcessingTime()
+                << "queued commands:" << queuedCommands;
+
+    // Replay/driver objects are owned by this thread. A forced termination or early return would
+    // risk use-after-free, so retain the mandatory wait without busy-spinning.
+    m_Thread->wait();
   }
 
   m_Thread->deleteLater();
@@ -463,20 +511,75 @@ ExecuteResult ReplayManager::ExecuteAndInject(const rdcstr &exe, const rdcstr &w
   return ret;
 }
 
-void ReplayManager::PushInvoke(ReplayManager::InvokeHandle *cmd)
+void ReplayManager::PushInvoke(ReplayManager::InvokeHandle *cmd, bool coalesceTag)
 {
-  if(m_Thread == NULL || !m_Thread->isRunning() || !m_Running)
+  QQueue<InvokeHandle *> superseded;
+  bool accepted = false;
+
+  {
+    QMutexLocker autolock(&m_RenderLock);
+
+    // CloseThread publishes m_Running=false before the replay thread drains its queue. Testing it
+    // under the queue lock prevents a producer from inserting after that drain and either leaking
+    // an async handle or leaving a blocking caller asleep forever.
+    if(m_Running.load(std::memory_order_acquire))
+    {
+      if(coalesceTag && !cmd->tag.isEmpty())
+      {
+        for(int i = 0; i < m_RenderQueue.count();)
+        {
+          if(m_RenderQueue[i]->tag == cmd->tag)
+            superseded.enqueue(m_RenderQueue.takeAt(i));
+          else
+            i++;
+        }
+      }
+
+      // ReplayLab work normally runs as short background replay-thread slices or
+      // bounded atomic transactions. All normal qrenderdoc work remains ahead of
+      // that background lane, including the submit-time context-freeze barrier.
+      // Only CaptureContext's real selected/effective EID transition advances the
+      // stale-result generation; viewer refresh and other maintenance invokes are
+      // queue activity, not user context changes. FIFO ordering is preserved
+      // independently within both classes.
+      if(IsReplayLabBackgroundInvoke(cmd->tag))
+      {
+        m_RenderQueue.enqueue(cmd);
+      }
+      else
+      {
+        if(IsUserReplayContextInvoke(cmd->tag))
+          m_ForegroundInvokeGeneration++;
+        int insertionIndex = 0;
+        while(insertionIndex < m_RenderQueue.count() &&
+              !IsReplayLabBackgroundInvoke(m_RenderQueue[insertionIndex]->tag))
+          insertionIndex++;
+
+        m_RenderQueue.insert(insertionIndex, cmd);
+      }
+      accepted = true;
+      m_RenderCondition.wakeAll();
+    }
+  }
+
+  // Retiring a std::function may destroy captures that call back into this manager, and releasing
+  // a blocking handle wakes arbitrary caller code. Do both only after dropping m_RenderLock.
+  while(!superseded.isEmpty())
+  {
+    InvokeHandle *old = superseded.dequeue();
+    if(old->selfdelete)
+      delete old;
+    else
+      old->processed.release();
+  }
+
+  if(!accepted)
   {
     if(cmd->selfdelete)
       delete cmd;
     else
       cmd->processed.release();
-    return;
   }
-
-  QMutexLocker autolock(&m_RenderLock);
-  m_RenderQueue.enqueue(cmd);
-  m_RenderCondition.wakeAll();
 }
 
 void ReplayManager::run(int proxyRenderer, const QString &capturefile, const ReplayOptions &opts,
@@ -525,7 +628,11 @@ void ReplayManager::run(int proxyRenderer, const QString &capturefile, const Rep
         m_RenderCondition.wait(&m_RenderLock, 10);
 
       if(!m_RenderQueue.isEmpty())
+      {
         cmd = m_RenderQueue.dequeue();
+        m_UserReplayContextInFlight = IsUserReplayContextInvoke(cmd->tag);
+        m_ExecutingInvokeGeneration.fetch_add(1, std::memory_order_acq_rel);
+      }
     }
 
     if(cmd == NULL)
@@ -555,6 +662,11 @@ void ReplayManager::run(int proxyRenderer, const QString &capturefile, const Rep
       }
     }
 
+    {
+      QMutexLocker autolock(&m_RenderLock);
+      m_UserReplayContextInFlight = false;
+    }
+
     // if it's a throwaway command, delete it
     if(cmd->selfdelete)
       delete cmd;
@@ -568,6 +680,7 @@ void ReplayManager::run(int proxyRenderer, const QString &capturefile, const Rep
 
     {
       QMutexLocker autolock(&m_RenderLock);
+      m_UserReplayContextInFlight = false;
       m_RenderQueue.swap(queue);
     }
 

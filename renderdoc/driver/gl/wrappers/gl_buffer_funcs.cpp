@@ -225,6 +225,7 @@ bool WrappedOpenGL::Serialise_glBindBuffer(SerialiserType &ser, GLenum target, G
 
       m_Buffers[GetResourceManager()->GetResID(buffer)].curType = target;
       m_Buffers[GetResourceManager()->GetResID(buffer)].creationFlags |= MakeBufferCategory(target);
+      TrackReplayPatchBinding(buffer, target);
 
       if(IsLoading(m_State) && m_CurEventID == 0)
         GL.glBindBuffer(target, prevbuf);
@@ -451,6 +452,9 @@ bool WrappedOpenGL::Serialise_glNamedBufferStorageEXT(SerialiserType &ser, GLuin
     GL.glNamedBufferStorageEXT(buffer.name, (GLsizeiptr)bytesize, data, flags);
 
     m_Buffers[GetResourceManager()->GetResID(buffer)].size = bytesize;
+    BufferData &patchInfo = m_Buffers[GetResourceManager()->GetResID(buffer)];
+    patchInfo.replayPatchMinSize = RDCMIN(patchInfo.replayPatchMinSize, bytesize);
+    patchInfo.replayPatchUnsafe |= (flags & eGL_SPARSE_STORAGE_BIT_ARB) != 0;
 
     AddResourceInitChunk(buffer);
   }
@@ -617,8 +621,10 @@ bool WrappedOpenGL::Serialise_glNamedBufferDataEXT(SerialiserType &ser, GLuint b
       m_Buffers[id].size = bytesize;
     }
 
-    if(IsAddingEvents())
-      AddEventResourceUsage(id, ResourceUsage::CPUWrite);
+    if(IsLoading(m_State) && m_CurEventID > 0)
+      m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::CPUWrite));
+
+    m_Buffers[id].replayPatchMinSize = RDCMIN(m_Buffers[id].replayPatchMinSize, bytesize);
 
     AddResourceInitChunk(buffer);
   }
@@ -963,9 +969,11 @@ bool WrappedOpenGL::Serialise_glNamedBufferSubDataEXT(SerialiserType &ser, GLuin
 
   if(IsReplayingAndReading())
   {
-    if(IsAddingEvents())
-      AddEventResourceUsage(GetResourceManager()->GetResID(buffer), ResourceUsage::CPUWrite);
+    if(IsLoading(m_State) && m_CurEventID > 0)
+      m_ResourceUses[GetResourceManager()->GetResID(buffer)].push_back(
+          EventUsage(m_CurEventID, ResourceUsage::CPUWrite));
 
+    TrackReplayCheckpointBufferWrite(buffer);
     GL.glNamedBufferSubDataEXT(buffer.name, (GLintptr)offset, (GLsizeiptr)bytesize, data);
 
     AddResourceInitChunk(buffer);
@@ -1102,10 +1110,11 @@ bool WrappedOpenGL::Serialise_glNamedCopyBufferSubDataEXT(SerialiserType &ser,
 
   if(IsReplayingAndReading())
   {
+    TrackReplayCheckpointBufferWrite(writeBuffer);
     GL.glNamedCopyBufferSubDataEXT(readBuffer.name, writeBuffer.name, (GLintptr)readOffset,
                                    (GLintptr)writeOffset, (GLsizeiptr)size);
 
-    if(IsAddingEvents())
+    if(IsLoading(m_State) && m_CurEventID > 0)
     {
       AddEvent();
 
@@ -1122,12 +1131,12 @@ bool WrappedOpenGL::Serialise_glNamedCopyBufferSubDataEXT(SerialiserType &ser,
 
       if(srcid == dstid)
       {
-        AddEventResourceUsage(srcid, ResourceUsage::Copy);
+        m_ResourceUses[srcid].push_back(EventUsage(m_CurEventID, ResourceUsage::Copy));
       }
       else
       {
-        AddEventResourceUsage(srcid, ResourceUsage::CopySrc);
-        AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+        m_ResourceUses[srcid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopySrc));
+        m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
       }
     }
   }
@@ -1292,6 +1301,7 @@ bool WrappedOpenGL::Serialise_glBindBufferBase(SerialiserType &ser, GLenum targe
   if(IsReplayingAndReading())
   {
     GL.glBindBufferBase(target, index, buffer.name);
+    TrackReplayPatchBinding(buffer, target);
 
     AddResourceInitChunk(buffer);
   }
@@ -1435,6 +1445,7 @@ bool WrappedOpenGL::Serialise_glBindBufferRange(SerialiserType &ser, GLenum targ
   if(IsReplayingAndReading())
   {
     GL.glBindBufferRange(target, index, buffer.name, (GLintptr)offset, (GLsizeiptr)size);
+    TrackReplayPatchBinding(buffer, target);
 
     AddResourceInitChunk(buffer);
   }
@@ -1593,6 +1604,7 @@ bool WrappedOpenGL::Serialise_glBindBuffersBase(SerialiserType &ser, GLenum targ
     {
       bufs.push_back(buffers[i].name);
 
+      TrackReplayPatchBinding(buffers[i], target);
       AddResourceInitChunk(buffers[i]);
     }
 
@@ -1796,6 +1808,7 @@ bool WrappedOpenGL::Serialise_glBindBuffersRange(SerialiserType &ser, GLenum tar
       {
         bufs.push_back(buffers[i].name);
 
+        TrackReplayPatchBinding(buffers[i], target);
         AddResourceInitChunk(buffers[i]);
       }
     }
@@ -1978,7 +1991,7 @@ bool WrappedOpenGL::Serialise_glInvalidateBufferData(SerialiserType &ser, GLuint
     ResourceId id = GetResourceManager()->GetResID(buffer);
 
     if(IsLoading(m_State))
-      AddEventResourceUsage(id, ResourceUsage::Discard);
+      m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
 
     GL.glInvalidateBufferData(buffer.name);
 
@@ -2008,7 +2021,7 @@ bool WrappedOpenGL::Serialise_glInvalidateBufferData(SerialiserType &ser, GLuint
 
       AddAction(action);
 
-      AddEventResourceUsage(id, ResourceUsage::Discard);
+      m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
     }
   }
 
@@ -2057,7 +2070,7 @@ bool WrappedOpenGL::Serialise_glInvalidateBufferSubData(SerialiserType &ser, GLu
     ResourceId id = GetResourceManager()->GetResID(buffer);
 
     if(IsLoading(m_State))
-      AddEventResourceUsage(id, ResourceUsage::Discard);
+      m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
 
     GL.glInvalidateBufferData(buffer.name);
 
@@ -2085,7 +2098,7 @@ bool WrappedOpenGL::Serialise_glInvalidateBufferSubData(SerialiserType &ser, GLu
 
       AddAction(action);
 
-      AddEventResourceUsage(id, ResourceUsage::Discard);
+      m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
     }
   }
 
@@ -2661,8 +2674,9 @@ bool WrappedOpenGL::Serialise_glUnmapNamedBufferEXT(SerialiserType &ser, GLuint 
 
   if(IsReplayingAndReading() && diffEnd > diffStart && MapWrittenData && length > 0)
   {
-    if(IsAddingEvents())
-      AddEventResourceUsage(GetResourceManager()->GetResID(buffer), ResourceUsage::CPUWrite);
+    if(IsLoading(m_State) && m_CurEventID > 0)
+      m_ResourceUses[GetResourceManager()->GetResID(buffer)].push_back(
+          EventUsage(m_CurEventID, ResourceUsage::CPUWrite));
 
     void *ptr = GL.glMapNamedBufferRangeEXT(buffer.name, (GLintptr)(offset + diffStart),
                                             GLsizeiptr(diffEnd - diffStart), GL_MAP_WRITE_BIT);
@@ -2879,8 +2893,9 @@ bool WrappedOpenGL::Serialise_glFlushMappedNamedBufferRangeEXT(SerialiserType &s
 
   if(IsReplayingAndReading() && buffer.name && FlushedData && length > 0)
   {
-    if(IsAddingEvents())
-      AddEventResourceUsage(GetResourceManager()->GetResID(buffer), ResourceUsage::CPUWrite);
+    if(IsLoading(m_State) && m_CurEventID > 0)
+      m_ResourceUses[GetResourceManager()->GetResID(buffer)].push_back(
+          EventUsage(m_CurEventID, ResourceUsage::CPUWrite));
 
     // perform a map of the range and copy the data, to emulate the modified region being flushed
     void *ptr = GL.glMapNamedBufferRangeEXT(buffer.name, (GLintptr)(MapOffset + offset),
@@ -3243,6 +3258,7 @@ bool WrappedOpenGL::Serialise_glTransformFeedbackBufferBase(SerialiserType &ser,
     // is necessary since these functions can be serialised even if ARB_dsa was not used originally,
     // and we need to support this case.
     GL.glTransformFeedbackBufferBase(xfb.name, index, buffer.name);
+    TrackReplayPatchBinding(buffer, eGL_TRANSFORM_FEEDBACK_BUFFER);
 
     AddResourceInitChunk(xfb);
   }
@@ -3300,6 +3316,7 @@ bool WrappedOpenGL::Serialise_glTransformFeedbackBufferRange(SerialiserType &ser
     // is necessary since these functions can be serialised even if ARB_dsa was not used originally,
     // and we need to support this case.
     GL.glTransformFeedbackBufferRange(xfb.name, index, buffer.name, (GLintptr)offset, (GLsizei)size);
+    TrackReplayPatchBinding(buffer, eGL_TRANSFORM_FEEDBACK_BUFFER);
 
     AddResourceInitChunk(xfb);
   }

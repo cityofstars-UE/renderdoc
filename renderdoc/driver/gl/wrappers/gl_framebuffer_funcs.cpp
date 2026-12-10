@@ -1829,7 +1829,7 @@ bool WrappedOpenGL::Serialise_glInvalidateNamedFramebufferData(SerialiserType &s
         if(action.copyDestination == ResourceId())
           action.copyDestination = id;
 
-        AddEventResourceUsage(id, ResourceUsage::Discard);
+        m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
       }
 
       AddAction(action);
@@ -2027,7 +2027,7 @@ bool WrappedOpenGL::Serialise_glInvalidateNamedFramebufferSubData(
         if(action.copyDestination == ResourceId())
           action.copyDestination = id;
 
-        AddEventResourceUsage(id, ResourceUsage::Discard);
+        m_ResourceUses[id].push_back(EventUsage(m_CurEventID, ResourceUsage::Discard));
       }
 
       AddAction(action);
@@ -2147,6 +2147,7 @@ bool WrappedOpenGL::Serialise_glBlitNamedFramebuffer(SerialiserType &ser,
     // we are running without ARB_dsa support, these functions are emulated in the obvious way. This
     // is necessary since these functions can be serialised even if ARB_dsa was not used originally,
     // and we need to support this case.
+    RecordReplayCheckpointTextureWrite(drawFramebuffer);
     GL.glBlitNamedFramebuffer(readFramebuffer.name, drawFramebuffer.name, srcX0, srcY0, srcX1,
                               srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 
@@ -2251,7 +2252,7 @@ bool WrappedOpenGL::Serialise_glBlitNamedFramebuffer(SerialiserType &ser,
         if(dstattachment == srcattachment && srctype == dsttype)
         {
           if(srcid != ResourceId())
-            AddEventResourceUsage(srcid, ResourceUsage::Copy);
+            m_ResourceUses[srcid].push_back(EventUsage(m_CurEventID, ResourceUsage::Copy));
         }
         else
         {
@@ -2263,16 +2264,16 @@ bool WrappedOpenGL::Serialise_glBlitNamedFramebuffer(SerialiserType &ser,
              m_Textures[dstid].curType != eGL_TEXTURE_2D_MULTISAMPLE_ARRAY)
           {
             if(srcid != ResourceId())
-              AddEventResourceUsage(srcid, ResourceUsage::ResolveSrc);
+              m_ResourceUses[srcid].push_back(EventUsage(m_CurEventID, ResourceUsage::ResolveSrc));
             if(dstid != ResourceId())
-              AddEventResourceUsage(dstid, ResourceUsage::ResolveDst);
+              m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::ResolveDst));
           }
           else
           {
             if(srcid != ResourceId())
-              AddEventResourceUsage(srcid, ResourceUsage::CopySrc);
+              m_ResourceUses[srcid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopySrc));
             if(dstid != ResourceId())
-              AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+              m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
           }
         }
       }

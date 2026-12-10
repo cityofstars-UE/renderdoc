@@ -198,7 +198,7 @@ Putting this all together we can then print this signature's data for that verte
         name = output.semanticIdxName
 
     print(f"    {name}: {fmt_vec(data)}")
-    
+
 Sample Output
 -------------
 

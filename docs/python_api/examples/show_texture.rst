@@ -106,7 +106,7 @@ With that done we can save the texture in both :data:`~renderdoc.FileType.JPG` a
 Finally we will save to :data:`~renderdoc.FileType.DDS`, and in this case we now have a texture format that can support mips and array slices. We'll change the configuration to ensure that all mips and all array slices are written to the same file.
 
 .. code:: python
-    
+
     # DDS textures can save multiple mips and array slices, so instead
     # of the default behaviour of saving mip 0 and slice 0, we set -1
     # which saves *all* mips and slices

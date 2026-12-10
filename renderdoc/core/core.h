@@ -39,6 +39,8 @@
 DECLARE_REFLECTION_ENUM(RENDERDOC_AnnotationType);
 DECLARE_REFLECTION_STRUCT(RENDERDOC_AnnotationValue);
 
+#define REMOTE_DLL_NAME "system_load.dll"
+
 class Chunk;
 struct RDCThumb;
 struct ReplayOptions;
@@ -118,6 +120,10 @@ struct IFrameCapturer
   virtual void StartFrameCapture(DeviceOwnedWindow devWnd) = 0;
   virtual bool EndFrameCapture(DeviceOwnedWindow devWnd) = 0;
   virtual bool DiscardFrameCapture(DeviceOwnedWindow devWnd) = 0;
+
+  // Used by capture bridges whose frame boundary comes from a different device. Normal frame
+  // capturers are always ready; bridged capturers can wait until real GPU work has been submitted.
+  virtual bool HasFrameCaptureWork() { return true; }
 
   virtual uint32_t SetObjectAnnotation(void *object, const char *key,
                                        RENDERDOC_AnnotationType valueType, uint32_t valueVectorWidth,
@@ -412,7 +418,8 @@ class RenderDoc
 public:
   struct FramePixels
   {
-    bytebuf pixels;
+    uint8_t *data = NULL;
+    uint32_t len = 0;
     uint32_t width = 0;
     uint32_t pitch = 0;
     uint32_t height = 0;
@@ -424,6 +431,9 @@ public:
     bool bgra = false;
     bool is_y_flipped = true;
     uint32_t pitch_requirement = 0;
+    uint32_t max_width = 0;
+    FramePixels() {}
+    ~FramePixels() { SAFE_DELETE_ARRAY(data); }
   };
 
   static RenderDoc &Inst();
@@ -496,7 +506,7 @@ public:
   void UnloadCrashHandler();
   void RegisterMemoryRegion(void *mem, size_t size);
   void UnregisterMemoryRegion(void *mem);
-  void ResamplePixels(const FramePixels &in, RDCThumb &out, uint32_t maxWidth = 2048);
+  void ResamplePixels(const FramePixels &in, RDCThumb &out);
   void EncodeThumbPixels(const RDCThumb &in, RDCThumb &out);
   RDCFile *CreateRDC(RDCDriver driver, uint32_t frameNum, const FramePixels &fp);
   void FinishCaptureWriting(RDCFile *rdc, uint32_t frameNumber);
@@ -592,6 +602,13 @@ public:
   // manually through the renderdoc API with NULL device/window handles
   void AddDeviceFrameCapturer(void *dev, IFrameCapturer *cap);
   void RemoveDeviceFrameCapturer(void *dev);
+
+  // Vulkan emulators can render and present through separate instances. Register capture-ready
+  // Vulkan devices here so a capture triggered on the presenting instance is mirrored to every
+  // rendering instance in the process.
+  void AddVulkanBridgeCapturer(IFrameCapturer *cap);
+  void RemoveVulkanBridgeCapturer(IFrameCapturer *cap);
+  bool IsVulkanBridgeCaptureReady(IFrameCapturer *primary);
 
   IFrameCapturer *MatchFrameCapturer(DeviceOwnedWindow devWnd);
 
@@ -734,7 +751,6 @@ private:
   VulkanLayerCheck m_VulkanCheck;
   VulkanLayerInstall m_VulkanInstall;
 
-  Threading::CriticalSection m_ShutdownLock;
   rdcarray<ShutdownFunction> m_ShutdownFunctions;
   rdcarray<EnvSetupFunction> m_EnvSetups;
 
@@ -755,6 +771,9 @@ private:
   std::map<DeviceOwnedWindow, FrameCap> m_WindowFrameCapturers;
   DeviceOwnedWindow m_ActiveWindow;
   std::map<void *, IFrameCapturer *> m_DeviceFrameCapturers;
+  rdcarray<IFrameCapturer *> m_VulkanBridgeCapturers;
+  PerformanceTimer m_VulkanBridgeCaptureTimer;
+  uint32_t m_VulkanBridgeEndDeferrals = 0;
 
   bool m_VendorExts[arraydim<VendorExtensions>()] = {};
 
@@ -781,6 +800,7 @@ private:
   SDObject *FindConfigSetting(const rdcstr &name);
 
   SDObject *m_Config = NULL;
+  bool m_ConfigLoadFailed = false;
 };
 
 struct DriverRegistration

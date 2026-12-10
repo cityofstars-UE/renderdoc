@@ -43,7 +43,8 @@ class FindReplace : public QFrame
   Q_OBJECT
 
 public:
-  explicit FindReplace(QList<ScintillaEdit *> &scintillas, QWidget *parent = 0);
+  explicit FindReplace(QWidget *parent);
+  FindReplace(QList<ScintillaEdit *> &scintillas, QWidget *parent);
   ~FindReplace();
 
   enum SearchContext
@@ -81,6 +82,8 @@ public:
   QString findText();
   void setReplaceText(QString text);
   QString replaceText();
+  void setResultCount(int current, int total);
+  void setSearchError(const QString &message);
 
   void performFind(bool down);
 
@@ -98,6 +101,13 @@ public slots:
   void resultsDoubleClick(int position, int line);
 
 signals:
+  void performFindRequested();
+  void performFindAllRequested();
+  void performReplaceRequested();
+  void performReplaceAllRequested();
+  void searchChanged();
+  void closeRequested();
+  void layoutChanged();
   void keyPress(QKeyEvent *e);
 
 private slots:
@@ -109,15 +119,17 @@ private slots:
   void on_replaceAll_clicked();
   void on_findMode_clicked();
   void on_replaceMode_clicked();
+  void on_close_clicked();
 
 private:
+  FindReplace(const QList<ScintillaEdit *> *scintillas, QWidget *parent);
   void keyPressEvent(QKeyEvent *event) override;
 
   Ui::FindReplace *ui;
 
   ToolWindowManager *m_DockManager = NULL;
 
-  QList<ScintillaEdit *> &m_Scintillas;
+  const QList<ScintillaEdit *> *const m_Scintillas;
   ScintillaEdit *m_FindResultsDisplay = NULL;
 
   sptr_t m_FindIndicator = -1;

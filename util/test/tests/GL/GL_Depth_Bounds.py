@@ -1,4 +1,7 @@
+import copy
 import rdtest
+import renderdoc as rd
+from typing import Tuple
 
 
 class GL_Depth_Bounds(rdtest.TestCase):
@@ -6,19 +9,20 @@ class GL_Depth_Bounds(rdtest.TestCase):
 
     def check_capture(self):
         eid = self.find_action("Test").nextAction.eventId
-        self.set_event(eid, False)
+        self.controller.SetFrameEvent(eid, False)
 
         glpipe = self.controller.GetGLPipelineState()
 
-        assert glpipe.depthState.depthBounds
+        self.check(glpipe.depthState.depthBounds)
 
         if (not rdtest.value_compare(glpipe.depthState.nearBound, 0.2) or
             not rdtest.value_compare(glpipe.depthState.farBound, 0.8)):
-            raise rdtest.TestFailureException(f"Bounds {glpipe.depthState.nearBound} - {glpipe.depthState.farBound} aren't as expected")
+            raise rdtest.TestFailureException("Bounds {} - {} aren't as expected"
+                                              .format(glpipe.depthState.nearBound, glpipe.depthState.farBound))
 
         pipe = self.controller.GetPipelineState()
 
-        tex = pipe.GetOutputTargets()[0].resource
+        tex: rd.ResourceId = pipe.GetOutputTargets()[0].resource
 
         self.check_pixel_value(tex, 200, 200, [0.0, 1.0, 0.0, 1.0])
         self.check_pixel_value(tex, 200, 100, [0.0, 1.0, 0.0, 1.0])

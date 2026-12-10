@@ -24,13 +24,17 @@
 
 #include "D3D11PipelineStateViewer.h"
 #include <float.h>
+#include <cmath>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QScrollBar>
+#include <QStringList>
 #include <QXmlStreamWriter>
 #include "Code/Resources.h"
+#include "Widgets/ComputeDebugSelector.h"
 #include "Widgets/Extended/RDHeaderView.h"
 #include "flowlayout/FlowLayout.h"
+#include "../../../renderdoc/maths/matrix.h"
 #include "toolwindowmanager/ToolWindowManager.h"
 #include "PipelineStateViewer.h"
 #include "ui_D3D11PipelineStateViewer.h"
@@ -71,11 +75,203 @@ struct D3D11ViewTag
 
 Q_DECLARE_METATYPE(D3D11ViewTag);
 
+namespace
+{
+struct CameraMatrixRecord
+{
+  Matrix4f matrix;
+  uint32_t byteOffset = 0;
+  bool transposed = false;
+};
+
+struct CameraCandidate
+{
+  uint32_t viewOffset = 0;
+  uint32_t inverseViewOffset = 0;
+  uint32_t viewProjectionOffset = 0;
+  bool transposed = false;
+  float position[3] = {};
+};
+
+static float MaxAbs(const Matrix4f &m)
+{
+  float ret = 0.0f;
+  for(size_t i = 0; i < 16; i++)
+    ret = qMax(ret, fabsf(m[i]));
+  return ret;
+}
+
+static float MaxAbsDifference(const Matrix4f &a, const Matrix4f &b)
+{
+  float ret = 0.0f;
+  for(size_t i = 0; i < 16; i++)
+    ret = qMax(ret, fabsf(a[i] - b[i]));
+  return ret;
+}
+
+static Matrix4f TransposeMatrix(const Matrix4f &m)
+{
+  Matrix4f ret;
+  for(size_t row = 0; row < 4; row++)
+    for(size_t column = 0; column < 4; column++)
+      ret[row * 4 + column] = m[column * 4 + row];
+  return ret;
+}
+
+static Matrix4f MultiplyMatrix(const Matrix4f &a, const Matrix4f &b)
+{
+  Matrix4f ret;
+  for(size_t row = 0; row < 4; row++)
+    for(size_t column = 0; column < 4; column++)
+      ret[row * 4 + column] = a[row * 4 + 0] * b[0 * 4 + column] +
+                              a[row * 4 + 1] * b[1 * 4 + column] +
+                              a[row * 4 + 2] * b[2 * 4 + column] +
+                              a[row * 4 + 3] * b[3 * 4 + column];
+  return ret;
+}
+
+static Matrix4f InverseRigidMatrix(const Matrix4f &m)
+{
+  Matrix4f ret = Matrix4f::Identity();
+
+  for(size_t row = 0; row < 3; row++)
+    for(size_t column = 0; column < 3; column++)
+      ret[row * 4 + column] = m[column * 4 + row];
+
+  for(size_t column = 0; column < 3; column++)
+    ret[12 + column] = -(m[12] * ret[column] + m[13] * ret[4 + column] +
+                         m[14] * ret[8 + column]);
+
+  return ret;
+}
+
+static bool IsFiniteMatrix(const Matrix4f &m)
+{
+  for(size_t i = 0; i < 16; i++)
+    if(!std::isfinite(m[i]))
+      return false;
+  return true;
+}
+
+static float Dot3(const Matrix4f &m, size_t a, size_t b)
+{
+  return m[a] * m[b] + m[a + 1] * m[b + 1] + m[a + 2] * m[b + 2];
+}
+
+static bool IsRigidView(const Matrix4f &m)
+{
+  if(!IsFiniteMatrix(m) || fabsf(m[3]) > 0.01f || fabsf(m[7]) > 0.01f ||
+     fabsf(m[11]) > 0.01f || fabsf(m[15] - 1.0f) > 0.01f)
+    return false;
+
+  if(fabsf(Dot3(m, 0, 0) - 1.0f) > 0.03f || fabsf(Dot3(m, 4, 4) - 1.0f) > 0.03f ||
+     fabsf(Dot3(m, 8, 8) - 1.0f) > 0.03f || fabsf(Dot3(m, 0, 4)) > 0.03f ||
+     fabsf(Dot3(m, 0, 8)) > 0.03f || fabsf(Dot3(m, 4, 8)) > 0.03f)
+    return false;
+
+  const float det3 = m[0] * (m[5] * m[10] - m[6] * m[9]) -
+                     m[4] * (m[1] * m[10] - m[2] * m[9]) +
+                     m[8] * (m[1] * m[6] - m[2] * m[5]);
+  if(fabsf(fabsf(det3) - 1.0f) > 0.05f)
+    return false;
+
+  // Object transforms and identity matrices are common false positives. The full detector still
+  // requires inverse and projection evidence, but excluding exact identity keeps diagnostics useful.
+  return MaxAbsDifference(m, Matrix4f::Identity()) > 0.001f;
+}
+
+static bool IsPerspectiveProjection(const Matrix4f &m)
+{
+  if(!IsFiniteMatrix(m))
+    return false;
+
+  const float scale = qMax(1.0f, MaxAbs(m));
+  if(fabsf(m[0]) < 0.0001f || fabsf(m[5]) < 0.0001f || fabsf(m[11]) < 0.25f ||
+     fabsf(m[15]) > 0.05f * scale)
+    return false;
+
+  // Permit off-axis projection and temporal jitter in [8] and [9], as well as reversed depth.
+  const size_t expectedZero[] = {1, 2, 3, 4, 6, 7, 12, 13};
+  for(size_t i : expectedZero)
+    if(fabsf(m[i]) > 0.05f * scale)
+      return false;
+
+  return true;
+}
+
+static rdcarray<CameraCandidate> FindCameraCandidates(const bytebuf &data)
+{
+  rdcarray<CameraMatrixRecord> matrices;
+  rdcarray<CameraMatrixRecord> rigid;
+
+  for(uint32_t offset = 0; offset + sizeof(float) * 16 <= data.size(); offset += 16)
+  {
+    float values[16];
+    memcpy(values, data.data() + offset, sizeof(values));
+    Matrix4f raw;
+    raw.SetFrom(values);
+
+    if(!IsFiniteMatrix(raw))
+      continue;
+
+    CameraMatrixRecord stored = {raw, offset, false};
+    CameraMatrixRecord transposed = {TransposeMatrix(raw), offset, true};
+    matrices.push_back(stored);
+    matrices.push_back(transposed);
+
+    if(IsRigidView(stored.matrix))
+      rigid.push_back(stored);
+    if(IsRigidView(transposed.matrix))
+      rigid.push_back(transposed);
+  }
+
+  rdcarray<CameraCandidate> ret;
+  for(const CameraMatrixRecord &view : rigid)
+  {
+    const Matrix4f inverse = InverseRigidMatrix(view.matrix);
+    const float inverseTolerance = 0.003f * qMax(1.0f, MaxAbs(inverse));
+
+    for(const CameraMatrixRecord &inverseView : rigid)
+    {
+      if(inverseView.transposed != view.transposed || inverseView.byteOffset == view.byteOffset ||
+         MaxAbsDifference(inverseView.matrix, inverse) > inverseTolerance)
+        continue;
+
+      for(const CameraMatrixRecord &viewProjection : matrices)
+      {
+        if(viewProjection.transposed != view.transposed ||
+           viewProjection.byteOffset == view.byteOffset ||
+           viewProjection.byteOffset == inverseView.byteOffset)
+          continue;
+
+        const Matrix4f projection = MultiplyMatrix(viewProjection.matrix, inverse);
+        if(!IsPerspectiveProjection(projection))
+          continue;
+
+        CameraCandidate candidate;
+        candidate.viewOffset = view.byteOffset;
+        candidate.inverseViewOffset = inverseView.byteOffset;
+        candidate.viewProjectionOffset = viewProjection.byteOffset;
+        candidate.transposed = view.transposed;
+        candidate.position[0] = inverse[12];
+        candidate.position[1] = inverse[13];
+        candidate.position[2] = inverse[14];
+        ret.push_back(candidate);
+      }
+    }
+  }
+
+  return ret;
+}
+}
+
 D3D11PipelineStateViewer::D3D11PipelineStateViewer(ICaptureContext &ctx,
                                                    PipelineStateViewer &common, QWidget *parent)
     : QFrame(parent), ui(new Ui::D3D11PipelineStateViewer), m_Ctx(ctx), m_Common(common)
 {
   ui->setupUi(this);
+
+  m_ComputeDebugSelector = new ComputeDebugSelector(this);
 
   const QIcon &action = Icons::action();
   const QIcon &action_hover = Icons::action_hover();
@@ -160,10 +356,8 @@ D3D11PipelineStateViewer::D3D11PipelineStateViewer(ICaptureContext &ctx,
     b->setMinimumSizeHint(QSize(250, 0));
   }
 
-  QObject::connect(ui->computeDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::computeDebugSelector_clicked);
-  QObject::connect(ui->pixelDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::pixelDebugSelector_clicked);
+  QObject::connect(m_ComputeDebugSelector, &ComputeDebugSelector::beginDebug, this,
+                   &D3D11PipelineStateViewer::computeDebugSelector_beginDebug);
 
   for(QToolButton *b : editButtons)
     QObject::connect(b, &QToolButton::clicked, &m_Common, &PipelineStateViewer::shaderEdit_clicked);
@@ -485,6 +679,97 @@ D3D11PipelineStateViewer::D3D11PipelineStateViewer(ICaptureContext &ctx,
 D3D11PipelineStateViewer::~D3D11PipelineStateViewer()
 {
   delete ui;
+  delete m_ComputeDebugSelector;
+}
+
+void D3D11PipelineStateViewer::on_detectCamera_clicked()
+{
+  if(!m_Ctx.IsCaptureLoaded())
+    return;
+
+  struct BoundConstantBuffer
+  {
+    uint32_t slot = 0;
+    Descriptor descriptor;
+  };
+
+  rdcarray<BoundConstantBuffer> buffers;
+  const uint32_t eventId = m_Ctx.CurEvent();
+  const ShaderStageMask vertexMask = MaskForStage(ShaderStage::Vertex);
+  for(size_t i = 0; i < m_Locations.size(); i++)
+  {
+    if(!(m_Locations[i].stageMask & vertexMask) ||
+       m_Locations[i].category != DescriptorCategory::ConstantBlock ||
+       m_Descriptors[i].resource == ResourceId())
+      continue;
+
+    buffers.push_back({m_Locations[i].fixedBindNumber, m_Descriptors[i]});
+  }
+
+  if(buffers.empty())
+  {
+    RDDialog::information(this, tr("Free Camera Diagnostics"),
+                          tr("No vertex shader constant buffers are bound at this event."));
+    return;
+  }
+
+  ui->detectCamera->setEnabled(false);
+  m_Ctx.Replay().AsyncInvoke([this, buffers, eventId](IReplayController *r) {
+    QStringList results;
+    for(const BoundConstantBuffer &binding : buffers)
+    {
+      const uint64_t scanLength = qMin<uint64_t>(binding.descriptor.byteSize, 64ULL * 1024ULL);
+      if(scanLength < sizeof(float) * 16)
+        continue;
+
+      bytebuf data = r->GetBufferData(binding.descriptor.resource, binding.descriptor.byteOffset,
+                                      scanLength);
+      const rdcarray<CameraCandidate> candidates = FindCameraCandidates(data);
+
+      for(const CameraCandidate &candidate : candidates)
+      {
+        results.push_back(
+            tr("VS b%1: View +%2, InverseView +%3, ViewProjection +%4, %5 storage, "
+               "camera = (%6, %7, %8)")
+                .arg(binding.slot)
+                .arg(candidate.viewOffset)
+                .arg(candidate.inverseViewOffset)
+                .arg(candidate.viewProjectionOffset)
+                .arg(candidate.transposed ? tr("transposed") : tr("direct"))
+                .arg(candidate.position[0], 0, 'g', 7)
+                .arg(candidate.position[1], 0, 'g', 7)
+                .arg(candidate.position[2], 0, 'g', 7));
+
+        if(results.count() >= 32)
+          break;
+      }
+
+      if(results.count() >= 32)
+        break;
+    }
+
+    GUIInvoke::call(this, [this, results, eventId]() {
+      ui->detectCamera->setEnabled(true);
+
+      if(results.isEmpty())
+      {
+        RDDialog::information(
+            this, tr("Free Camera Diagnostics"),
+            tr("No complete View + InverseView + ViewProjection group was found in the currently "
+               "bound VS constant-buffer ranges. This event may use a different camera layout, "
+               "or it may not be a scene draw."));
+      }
+      else
+      {
+        QString message =
+            tr("Camera candidates at EID %1:\n\n%2").arg(eventId).arg(results.join(lit("\n")));
+        if(results.count() == 32)
+          message += tr("\n\nOnly the first 32 candidates are shown.");
+
+        RDDialog::information(this, tr("Free Camera Diagnostics"), message);
+      }
+    });
+  });
 }
 
 void D3D11PipelineStateViewer::OnCaptureLoaded()
@@ -573,6 +858,35 @@ ResourceId D3D11PipelineStateViewer::GetResource(RDTreeWidgetItem *item)
   }
 
   return ResourceId();
+}
+
+bool D3D11PipelineStateViewer::GetTextureHistoryDetails(RDTreeWidgetItem *item,
+                                                        Subresource &subresource,
+                                                        CompType &typeCast)
+{
+  subresource = Subresource();
+
+  ResourceId resource = GetResource(item);
+  TextureDescription *tex = m_Ctx.GetTexture(resource);
+  if(tex == NULL)
+    return false;
+
+  typeCast = tex->format.compType;
+
+  QVariant tag = item->tag();
+  if(tag.canConvert<D3D11ViewTag>())
+  {
+    const Descriptor &descriptor = tag.value<D3D11ViewTag>().desc;
+    if(descriptor.resource == resource)
+    {
+      subresource.mip = descriptor.firstMip;
+      subresource.slice = descriptor.firstSlice;
+      typeCast = descriptor.format.compType;
+    }
+  }
+
+  subresource.sample = tex->msSamp > 1 ? TextureDisplay::ResolveSamples : 0;
+  return true;
 }
 
 void D3D11PipelineStateViewer::on_showUnused_toggled(bool checked)
@@ -1193,7 +1507,6 @@ void D3D11PipelineStateViewer::clearState()
   ui->predicateGroup->setVisible(false);
 
   ui->computeDebugSelector->setEnabled(false);
-  ui->pixelDebugSelector->setEnabled(false);
 }
 
 void D3D11PipelineStateViewer::setShaderState(const D3D11Pipe::Shader &stage, RDLabel *shader,
@@ -1815,7 +2128,7 @@ void D3D11PipelineStateViewer::setState()
                 if(res.fixedBindNumber == reg)
                 {
                   shaderBind = &res;
-                  usedSlot = HasAccess(refl->stage, m_Locations[i].category, b);
+                  usedSlot = HasAccess(stage, m_Locations[i].category, b);
                   break;
                 }
               }
@@ -2098,7 +2411,56 @@ void D3D11PipelineStateViewer::setState()
   ui->stencils->clearSelection();
   ui->stencils->endUpdate();
 
-  m_Common.SetupDebugSelectors(ui->computeDebugSelector, ui->pixelDebugSelector);
+  // set up thread debugging inputs
+  bool enableDebug = m_Ctx.APIProps().shaderDebugging && state.computeShader.reflection &&
+                     state.computeShader.reflection->debugInfo.debuggable && action &&
+                     (action->flags & ActionFlags::Dispatch);
+  if(enableDebug)
+  {
+    // Validate dispatch/threadgroup dimensions
+    enableDebug &= action->dispatchDimension[0] > 0;
+    enableDebug &= action->dispatchDimension[1] > 0;
+    enableDebug &= action->dispatchDimension[2] > 0;
+
+    const rdcfixedarray<uint32_t, 3> &threadDims =
+        (action->dispatchThreadsDimension[0] == 0)
+            ? state.computeShader.reflection->dispatchThreadsDimension
+            : action->dispatchThreadsDimension;
+    enableDebug &= threadDims[0] > 0;
+    enableDebug &= threadDims[1] > 0;
+    enableDebug &= threadDims[2] > 0;
+  }
+
+  if(enableDebug)
+  {
+    ui->computeDebugSelector->setEnabled(true);
+
+    // set maximums for CS debugging
+    m_ComputeDebugSelector->SetThreadBounds(
+        action->dispatchDimension, (action->dispatchThreadsDimension[0] == 0)
+                                       ? state.computeShader.reflection->dispatchThreadsDimension
+                                       : action->dispatchThreadsDimension);
+
+    ui->computeDebugSelector->setToolTip(
+        tr("Debug this compute shader by specifying group/thread ID or dispatch ID"));
+  }
+  else
+  {
+    ui->computeDebugSelector->setEnabled(false);
+
+    if(!m_Ctx.APIProps().shaderDebugging)
+      ui->computeDebugSelector->setToolTip(tr("This API does not support shader debugging"));
+    else if(!action || !(action->flags & ActionFlags::Dispatch))
+      ui->computeDebugSelector->setToolTip(tr("No dispatch selected"));
+    else if(!state.computeShader.reflection)
+      ui->computeDebugSelector->setToolTip(tr("No compute shader bound"));
+    else if(!state.computeShader.reflection->debugInfo.debuggable)
+      ui->computeDebugSelector->setToolTip(
+          tr("This shader doesn't support debugging: %1")
+              .arg(state.computeShader.reflection->debugInfo.debugStatus));
+    else
+      ui->computeDebugSelector->setToolTip(tr("Invalid dispatch/threadgroup dimensions."));
+  }
 
   // highlight the appropriate stages in the flowchart
   if(action == NULL)
@@ -3386,4 +3748,100 @@ void D3D11PipelineStateViewer::on_meshView_clicked()
   if(!m_Ctx.HasMeshPreview())
     m_Ctx.ShowMeshPreview();
   ToolWindowManager::raiseToolWindow(m_Ctx.GetMeshPreview()->Widget());
+}
+
+void D3D11PipelineStateViewer::on_computeDebugSelector_clicked()
+{
+  // Check whether debugging is valid for this event before showing the dialog
+  if(!m_Ctx.IsCaptureLoaded())
+    return;
+
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  RDDialog::show(m_ComputeDebugSelector);
+}
+
+void D3D11PipelineStateViewer::computeDebugSelector_beginDebug(
+    const rdcfixedarray<uint32_t, 3> &group, const rdcfixedarray<uint32_t, 3> &thread)
+{
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  // The progress dialog can publish a newer event while this debug request is running.
+  // Retain the reflection used to start the request until the viewer has taken its own copy.
+  const ShaderReflection shaderSnapshot(*shaderDetails);
+  shaderDetails = &shaderSnapshot;
+  const ResourceId pipeline = m_Ctx.CurPipelineState().GetComputePipelineObject();
+
+  struct threadSelect
+  {
+    rdcfixedarray<uint32_t, 3> g;
+    rdcfixedarray<uint32_t, 3> t;
+  } debugThread = {
+      // g[]
+      {group[0], group[1], group[2]},
+      // t[]
+      {thread[0], thread[1], thread[2]},
+  };
+
+  bool done = false;
+  ShaderDebugTrace *trace = NULL;
+
+  m_Ctx.Replay().AsyncInvoke([&trace, &done, debugThread](IReplayController *r) {
+    trace = r->DebugThread(debugThread.g, debugThread.t);
+
+    if(trace->debugger == NULL)
+    {
+      r->FreeTrace(trace);
+      trace = NULL;
+    }
+
+    done = true;
+  });
+
+  QString debugContext = lit("Group [%1,%2,%3] Thread [%4,%5,%6]")
+                             .arg(group[0])
+                             .arg(group[1])
+                             .arg(group[2])
+                             .arg(thread[0])
+                             .arg(thread[1])
+                             .arg(thread[2]);
+
+  // wait a short while before displaying the progress dialog (which won't show if we're already
+  // done by the time we reach it)
+  for(int i = 0; !done && i < 100; i++)
+    QThread::msleep(5);
+
+  ShowProgressDialog(this, tr("Debugging %1").arg(debugContext), [&done]() { return done; });
+
+  if(!trace)
+  {
+    RDDialog::critical(
+        this, tr("Error debugging"),
+        tr("Error debugging thread - make sure a valid group and thread is selected"));
+    return;
+  }
+
+  // viewer takes ownership of the trace
+  IShaderViewer *s = m_Ctx.DebugShader(
+      shaderDetails, pipeline, trace, debugContext);
+
+  m_Ctx.AddDockWindow(s->Widget(), DockReference::AddTo, this);
 }

@@ -145,9 +145,6 @@
     <Filter Include="Shaders">
       <UniqueIdentifier>{d8130624-7075-486d-91fc-b5ab8cd2b811}</UniqueIdentifier>
     </Filter>
-    <Filter Include="3rdparty\fasthash">
-      <UniqueIdentifier>{a761d17a-d803-4c21-9b08-97fb1fc204c3}</UniqueIdentifier>
-    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="maths\camera.h">
@@ -202,6 +199,9 @@
       <Filter>Core</Filter>
     </ClInclude>
     <ClInclude Include="replay\replay_driver.h">
+      <Filter>Replay</Filter>
+    </ClInclude>
+    <ClInclude Include="replay\replay_resource_versions.h">
       <Filter>Replay</Filter>
     </ClInclude>
     <ClInclude Include="replay\replay_controller.h">
@@ -585,8 +585,11 @@
     <ClInclude Include="core\rdcbytetrie.h">
       <Filter>Core</Filter>
     </ClInclude>
-    <ClInclude Include="3rdparty\fasthash\fasthash.h">
-      <Filter>3rdparty\fasthash</Filter>
+    <ClInclude Include="core\python_loader.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="core\api_monitor.h">
+      <Filter>Core</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
@@ -759,6 +762,9 @@
       <Filter>Replay</Filter>
     </ClCompile>
     <ClCompile Include="replay\replay_driver.cpp">
+      <Filter>Replay</Filter>
+    </ClCompile>
+    <ClCompile Include="replay\replay_resource_versions.cpp">
       <Filter>Replay</Filter>
     </ClCompile>
     <ClCompile Include="core\precompiled.cpp">
@@ -986,6 +992,18 @@
     <ClCompile Include="core\gpu_address_range_tracker.cpp">
       <Filter>Core</Filter>
     </ClCompile>
+    <ClCompile Include="core\python_loader.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\api_monitor.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\api_monitor_pymodule.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="core\api_monitor_export.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
     <ClCompile Include="common\jobsystem.cpp">
       <Filter>Common</Filter>
     </ClCompile>
@@ -995,8 +1013,8 @@
     <ClCompile Include="shaders\controlflow.cpp">
       <Filter>Shaders</Filter>
     </ClCompile>
-    <ClCompile Include="3rdparty\fasthash\fasthash.c">
-      <Filter>3rdparty\fasthash</Filter>
+    <ClCompile Include="os\win32\win32_pe_parse.cpp">
+      <Filter>OS\Win32</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

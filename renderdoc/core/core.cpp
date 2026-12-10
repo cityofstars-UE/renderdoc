@@ -24,6 +24,7 @@
  ******************************************************************************/
 
 #include "core/core.h"
+#include "core/api_monitor.h"
 #include <time.h>
 #include <algorithm>
 #include "api/replay/version.h"
@@ -54,6 +55,10 @@ RDOC_DEBUG_CONFIG(bool, Capture_Debug_SnapshotDiagnosticLog, false,
 
 RDOC_CONFIG(bool, Capture_IncludeExtendedThumbnail, false,
             "Save the thumbnail unresized and losslessly encoded during capture.");
+
+RDOC_CONFIG(bool, Vulkan_Hack_BridgeMultipleCapturers, true,
+            "Capture all Vulkan instances in a process together. This is needed for emulators "
+            "which render and present on separate Vulkan instances.");
 
 RDOC_CONFIG(bool, Replay_Debug_PrintChunkTimings, false, "Print stats of chunk processing times");
 
@@ -525,7 +530,7 @@ void RenderDoc::RecreateCrashHandler()
 
   // only create crash handler when we're not in renderdoccmd (to prevent infinite loop as
   // the crash handler itself launches renderdoccmd)
-  if(exename.contains("renderdoccmd"))
+  if(exename.contains("renderdoccmd") || exename.contains("render_soco_doccmd"))
     return;
 
 #if ENABLED(RDOC_WIN32)
@@ -759,16 +764,29 @@ void RenderDoc::Initialise()
   }
 
   ProcessConfig();
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  // Only initialize API Monitor when injected into a target process, not in the UI/replay process.
+  // The UI has its own Python interpreter and they would conflict.
+  if(!IsReplayApp())
+    ApiMonitor::Inst().Initialise();
+#endif
 }
 
 RenderDoc::~RenderDoc()
 {
+#if RENDERDOC_ENABLE_API_MONITOR
+  ApiMonitor::Inst().Shutdown();
+#endif
+
   if(m_ExHandler)
   {
     UnloadCrashHandler();
   }
 
-  ShutdownReplay();
+  for(auto it = m_ShutdownFunctions.begin(); it != m_ShutdownFunctions.end(); ++it)
+    (*it)();
+  m_ShutdownFunctions.clear();
 
   for(size_t i = 0; i < m_Captures.size(); i++)
   {
@@ -1026,21 +1044,13 @@ void RenderDoc::ShutdownReplay()
 
   // call shutdown functions early, as we only want to do these in the RenderDoc destructor if we
   // have no other choice (i.e. we're capturing).
-  rdcarray<ShutdownFunction> funcs;
-  {
-    SCOPED_LOCK(m_ShutdownLock);
-    funcs.swap(m_ShutdownFunctions);
-  }
-
-  for(auto it = funcs.begin(); it != funcs.end(); ++it)
+  for(auto it = m_ShutdownFunctions.begin(); it != m_ShutdownFunctions.end(); ++it)
     (*it)();
-  funcs.clear();
+  m_ShutdownFunctions.clear();
 }
 
 void RenderDoc::RegisterShutdownFunction(ShutdownFunction func)
 {
-  SCOPED_LOCK(m_ShutdownLock);
-
   auto it = std::lower_bound(m_ShutdownFunctions.begin(), m_ShutdownFunctions.end(), func);
   if(it == m_ShutdownFunctions.end() || *it != func)
     m_ShutdownFunctions.insert(it - m_ShutdownFunctions.begin(), func);
@@ -1134,7 +1144,43 @@ void RenderDoc::StartFrameCapture(DeviceOwnedWindow devWnd)
   IFrameCapturer *frameCap = MatchFrameCapturer(devWnd);
   if(frameCap)
   {
+    bool bridgedVulkanCapture = false;
+
+    // Some Android emulators render off-screen on one Vulkan instance and present from another.
+    // Start the rendering instances first so they cannot miss work submitted while the presenting
+    // instance transitions into capture mode.
+    {
+      SCOPED_LOCK(m_CapturerListLock);
+      if(m_VulkanBridgeCapturers.contains(frameCap))
+      {
+        if(m_VulkanBridgeCapturers.size() > 1)
+        {
+          bridgedVulkanCapture = true;
+          RDCLOG("Starting bridged Vulkan capture across %zu devices",
+                 m_VulkanBridgeCapturers.size());
+        }
+
+        for(IFrameCapturer *bridgeCap : m_VulkanBridgeCapturers)
+          if(bridgeCap != frameCap)
+            bridgeCap->StartFrameCapture(DeviceOwnedWindow(NULL, NULL));
+      }
+    }
+
     frameCap->StartFrameCapture(devWnd);
+
+    // Preparing initial contents can take several seconds. Start the bounded end-deferral timer
+    // only after every capturer has entered active capture, otherwise the first present after a
+    // slow capture start would immediately hit the timeout.
+    if(bridgedVulkanCapture)
+    {
+      SCOPED_LOCK(m_CapturerListLock);
+      if(m_VulkanBridgeCapturers.contains(frameCap) && m_VulkanBridgeCapturers.size() > 1)
+      {
+        m_VulkanBridgeCaptureTimer.Restart();
+        m_VulkanBridgeEndDeferrals = 0;
+      }
+    }
+
     m_CapturesActive++;
   }
 }
@@ -1164,7 +1210,21 @@ bool RenderDoc::EndFrameCapture(DeviceOwnedWindow devWnd)
   IFrameCapturer *frameCap = MatchFrameCapturer(devWnd);
   if(frameCap)
   {
-    bool ret = frameCap->EndFrameCapture(devWnd);
+    bool ret = true;
+
+    // Finish bridged rendering instances before the presenting instance. Apart from keeping all
+    // instances on the same frame boundary, this makes the useful rendering capture appear first.
+    {
+      SCOPED_LOCK(m_CapturerListLock);
+      if(m_VulkanBridgeCapturers.contains(frameCap))
+      {
+        for(IFrameCapturer *bridgeCap : m_VulkanBridgeCapturers)
+          if(bridgeCap != frameCap)
+            ret &= bridgeCap->EndFrameCapture(DeviceOwnedWindow(NULL, NULL));
+      }
+    }
+
+    ret &= frameCap->EndFrameCapture(devWnd);
     m_CapturesActive--;
     return ret;
   }
@@ -1176,7 +1236,19 @@ bool RenderDoc::DiscardFrameCapture(DeviceOwnedWindow devWnd)
   IFrameCapturer *frameCap = MatchFrameCapturer(devWnd);
   if(frameCap)
   {
-    bool ret = frameCap->DiscardFrameCapture(devWnd);
+    bool ret = true;
+
+    {
+      SCOPED_LOCK(m_CapturerListLock);
+      if(m_VulkanBridgeCapturers.contains(frameCap))
+      {
+        for(IFrameCapturer *bridgeCap : m_VulkanBridgeCapturers)
+          if(bridgeCap != frameCap)
+            ret &= bridgeCap->DiscardFrameCapture(DeviceOwnedWindow(NULL, NULL));
+      }
+    }
+
+    ret &= frameCap->DiscardFrameCapture(devWnd);
     m_CapturesActive--;
     return ret;
   }
@@ -1249,6 +1321,10 @@ void RenderDoc::Tick()
     Threading::JoinThread(t);
     Threading::CloseThread(t);
   }
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  ApiMonitor::Inst().Tick();
+#endif
 }
 
 void RenderDoc::CycleActiveWindow()
@@ -1524,7 +1600,7 @@ bool RenderDoc::ShouldTriggerCapture(uint32_t frameNumber)
   return ret;
 }
 
-void RenderDoc::ResamplePixels(const FramePixels &in, RDCThumb &out, uint32_t maxWidth)
+void RenderDoc::ResamplePixels(const FramePixels &in, RDCThumb &out)
 {
   if(in.width == 0 || in.height == 0)
   {
@@ -1535,14 +1611,14 @@ void RenderDoc::ResamplePixels(const FramePixels &in, RDCThumb &out, uint32_t ma
   // code below assumes pitch_requirement is a power of 2 number
   RDCASSERT((in.pitch_requirement & (in.pitch_requirement - 1)) == 0);
 
-  out.width = (uint16_t)RDCMIN(maxWidth, in.width);
+  out.width = (uint16_t)RDCMIN(in.max_width, in.width);
   out.width &= ~(in.pitch_requirement - 1);    // align down to multiple of in.
   out.height = uint16_t(out.width * in.height / in.width);
   out.pixels.resize(3 * out.width * out.height);
   out.format = FileType::Raw;
 
-  byte *dst = out.pixels.data();
-  const byte *source = in.pixels.data();
+  byte *dst = (byte *)out.pixels.data();
+  byte *source = (byte *)in.data;
 
   for(uint32_t y = 0; y < out.height; y++)
   {
@@ -1550,7 +1626,7 @@ void RenderDoc::ResamplePixels(const FramePixels &in, RDCThumb &out, uint32_t ma
     {
       uint32_t xSource = x * in.width / out.width;
       uint32_t ySource = y * in.height / out.height;
-      const byte *src = &source[in.stride * xSource + in.pitch * ySource];
+      byte *src = &source[in.stride * xSource + in.pitch * ySource];
 
       if(in.buf1010102)
       {
@@ -1703,7 +1779,7 @@ RDCFile *RenderDoc::CreateRDC(RDCDriver driver, uint32_t frameNum, const FramePi
   }
 
   RDCThumb outRaw, outThumb;
-  if(!fp.pixels.empty())
+  if(fp.data)
   {
     // point sample info into raw buffer
     ResamplePixels(fp, outRaw);
@@ -2343,6 +2419,84 @@ void RenderDoc::RemoveDeviceFrameCapturer(void *dev)
   m_DeviceFrameCapturers.erase(dev);
 }
 
+void RenderDoc::AddVulkanBridgeCapturer(IFrameCapturer *cap)
+{
+  if(IsReplayApp() || !Vulkan_Hack_BridgeMultipleCapturers())
+    return;
+
+  if(cap == NULL || cap->GetFrameCaptureDriver() != RDCDriver::Vulkan)
+  {
+    RDCERR("Invalid Vulkan bridge frame capturer %#p", cap);
+    return;
+  }
+
+  SCOPED_LOCK(m_CapturerListLock);
+
+  if(!m_VulkanBridgeCapturers.contains(cap))
+  {
+    RDCLOG("Adding Vulkan bridge frame capturer %#p", cap);
+    m_VulkanBridgeCapturers.push_back(cap);
+  }
+}
+
+void RenderDoc::RemoveVulkanBridgeCapturer(IFrameCapturer *cap)
+{
+  if(IsReplayApp())
+    return;
+
+  if(cap == NULL)
+    return;
+
+  SCOPED_LOCK(m_CapturerListLock);
+
+  if(m_VulkanBridgeCapturers.contains(cap))
+  {
+    RDCLOG("Removing Vulkan bridge frame capturer %#p", cap);
+    m_VulkanBridgeCapturers.removeOne(cap);
+  }
+}
+
+bool RenderDoc::IsVulkanBridgeCaptureReady(IFrameCapturer *primary)
+{
+  // A presenting emulator instance can be one or more frames ahead of or behind the instance that
+  // renders into the shared off-screen image. Do not end an automatic present-based capture until
+  // at least one other Vulkan instance has submitted real command buffers into the capture.
+  const double maxWaitMS = 500.0;
+  const uint32_t maxPresentDeferrals = 60;
+
+  SCOPED_LOCK(m_CapturerListLock);
+
+  if(!m_VulkanBridgeCapturers.contains(primary) || m_VulkanBridgeCapturers.size() <= 1)
+    return true;
+
+  for(IFrameCapturer *bridgeCap : m_VulkanBridgeCapturers)
+  {
+    if(bridgeCap != primary && bridgeCap->HasFrameCaptureWork())
+    {
+      RDCLOG("Ending bridged Vulkan capture after %u deferred presents (%.1f ms)",
+             m_VulkanBridgeEndDeferrals, m_VulkanBridgeCaptureTimer.GetMilliseconds());
+      return true;
+    }
+  }
+
+  const double elapsedMS = m_VulkanBridgeCaptureTimer.GetMilliseconds();
+  if(elapsedMS < maxWaitMS && m_VulkanBridgeEndDeferrals < maxPresentDeferrals)
+  {
+    m_VulkanBridgeEndDeferrals++;
+
+    if(m_VulkanBridgeEndDeferrals == 1 || (m_VulkanBridgeEndDeferrals % 15) == 0)
+      RDCLOG("Deferring bridged Vulkan capture end: no secondary queue submit after %.1f ms",
+             elapsedMS);
+
+    return false;
+  }
+
+  RDCWARN(
+      "Ending bridged Vulkan capture without a secondary queue submit after %u presents (%.1f ms)",
+      m_VulkanBridgeEndDeferrals, elapsedMS);
+  return true;
+}
+
 void RenderDoc::AddFrameCapturer(DeviceOwnedWindow devWnd, IFrameCapturer *cap)
 {
   if(IsReplayApp())
@@ -2468,9 +2622,9 @@ bool RenderDoc::DoesTrackedFileExist(const rdcstr &nickname) const
 // return false if the nickname already exists
 bool RenderDoc::AddTrackedFileReference(const rdcstr &nickname, const rdcstr &filepath)
 {
+  if(DoesTrackedFileExist(nickname))
+    return false;
   SCOPED_WRITELOCK(m_TrackedFilesLock);
-  // do not allow duplicates, overwrite with latest if we add the same one
-  m_TrackedFiles.removeIf([nickname](const TrackedFile &f) { return f.nickname == nickname; });
   m_TrackedFiles.emplace_back(nickname, filepath);
   return true;
 }
@@ -2798,7 +2952,8 @@ TEST_CASE("Check ResamplePixels", "[core][resamplepixels]")
   uint32_t countComponents = 3;
   uint32_t stride = bytesPerComponent * countComponents;
   uint32_t pitch = width * stride;
-  sourcePixels.pixels.resize(pitch * height);
+  sourcePixels.data = new byte[pitch * height];
+  sourcePixels.len = 0;
   sourcePixels.width = width;
   sourcePixels.pitch = width * stride;
   sourcePixels.height = height;
@@ -2809,8 +2964,9 @@ TEST_CASE("Check ResamplePixels", "[core][resamplepixels]")
   sourcePixels.buf5551 = false;
   sourcePixels.bgra = false;
   sourcePixels.pitch_requirement = width;
+  sourcePixels.max_width = width;
 
-  byte *source = (byte *)sourcePixels.pixels.data();
+  byte *source = (byte *)sourcePixels.data;
   for(uint32_t y = 0; y < height; ++y)
   {
     for(uint32_t x = 0; x < width; ++x)
@@ -2879,8 +3035,9 @@ TEST_CASE("Check ResamplePixels", "[core][resamplepixels]")
 
   RDCThumb thumbOutDownsample;
   sourcePixels.bgra = false;
+  sourcePixels.max_width = 2;
   sourcePixels.pitch_requirement = 2;
-  RenderDoc::Inst().ResamplePixels(sourcePixels, thumbOutDownsample, 2);
+  RenderDoc::Inst().ResamplePixels(sourcePixels, thumbOutDownsample);
   CHECK(thumbOutDownsample.width == 2);
   CHECK(thumbOutDownsample.height == 2);
   dest = (byte *)thumbOutDownsample.pixels.data();

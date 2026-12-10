@@ -1,9 +1,9 @@
-<?xml version="1.0" encoding="utf-8"?> 
+<?xml version="1.0" encoding="utf-8"?>
 <AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
   <Type Name="python38.dll!_object">
     <!-- TODO: Set, Slice, DateTime (and sub types), Complex, Range, OrderedDict,
          Exception, Traceback, Frame, Generator, Iterator, Method, InstanceMethod -->
-  
+
     <!-- None -->
     <DisplayString Condition="(python38.dll!_typeobject *)ob_type == &amp;python38.dll!_PyNone_Type">
       None
@@ -56,7 +56,7 @@
     <!-- Longs -->
 
     <!-- 30 bit digits -->
-    
+
     <!-- up to 30 bits -->
     <DisplayString Condition="(python38.dll!_typeobject *)ob_type == &amp;python38.dll!PyLong_Type &amp;&amp;
                               sizeof(((python38.dll!PyLongObject *)this)->ob_digit) == 4 &amp;&amp;
@@ -135,7 +135,7 @@
       (uint64_t(((python38.dll!PyLongObject *)this)->ob_digit[4])&lt;&lt;60)
       }
     </DisplayString>
-    
+
     <!-- overflow -->
     <DisplayString Condition="(python38.dll!_typeobject *)ob_type == &amp;python38.dll!PyLong_Type">
       Python Big Integer
@@ -219,7 +219,7 @@
         <Variable Name="dk_size" InitialValue="((python38.dll!PyDictObject *)this)->ma_keys->dk_size" />
         <Variable Name="offset" InitialValue="dk_size&lt;=0xff ? 1 : dk_size&lt;=0xffff ? 2 : dk_size&lt;=0xffffffff ? 4 : 8" />
         <Variable Name="entries" InitialValue="(python38.dll!PyDictKeyEntry *)(((python38.dll!PyDictObject *)this)->ma_keys->dk_indices + offset*dk_size)" />
-      
+
         <Loop>
           <Break Condition="i>=nentries" />
           <Item Condition="entries[i].me_key" Name="{*entries[i].me_key}">*entries[i].me_value</Item>
@@ -232,13 +232,13 @@
         <Variable Name="i" InitialValue="0" />
         <Variable Name="nentries" InitialValue="((python38.dll!PyDictObject *)this)->ma_keys->dk_nentries" />
         <Variable Name="entries" InitialValue="(python38.dll!PyDictKeyEntry *)((python38.dll!PyDictObject *)this)->ma_values" />
-        
+
         <Loop>
           <Break Condition="i>=nentries" />
           <Item Condition="entries[i].me_key" Name="{*entries[i].me_key}">*entries[i].me_value</Item>
           <Exec>i++</Exec>
         </Loop>
-        
+
       </CustomListItems>
 
       <!-- End Dictionaries -->
@@ -286,7 +286,7 @@
       <Item Name="String State" Condition="(python38.dll!_typeobject *)ob_type == &amp;python38.dll!PyUnicode_Type">
         ((python38.dll!PyASCIIObject *)this)->state
       </Item>
-      
+
       <!-- Compact ASCII strings -->
       <Item Name="ASCII String Object" Condition="(python38.dll!_typeobject *)ob_type == &amp;python38.dll!PyUnicode_Type &amp;&amp;
                                                   ((python38.dll!PyASCIIObject *)this)->state.ascii &amp;&amp;

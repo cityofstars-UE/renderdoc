@@ -140,9 +140,9 @@ The following libraries and components are incorporated into RenderDoc, listed h
 
   Used to simplify compatibility with a broad range of Python versions.
 
-* `fast-hash <https://github.com/ztanml/fast-hash>`_ - Copyright (C) 2012 Zilong Tan (eric.zltan@gmail.com). Distributed under the MIT License.
+* `intellij-community <https://github.com/JetBrains/intellij-community>`_ - Copyright Contributors to the intellij-community project. Distributed under the Apache License.
 
-  Used for hashing in internal caches.
+  Used to generate Python stubs for binary modules.
 
 Thanks
 ------

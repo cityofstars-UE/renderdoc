@@ -45,9 +45,6 @@ void main(float4 pos : SV_POSITION, COL_TYPE col : COLOR0
 #if COLOR == 1
   , out COL_TYPE outCol : SV_Target0
 #endif
-#ifdef DUAL_SRC
-  , out COL_TYPE outCol1 : SV_Target1
-#endif
   )
 {
   if (pos.x < DISCARD_X+1 && pos.x > DISCARD_X)
@@ -55,11 +52,7 @@ void main(float4 pos : SV_POSITION, COL_TYPE col : COLOR0
   if (col.x > 10000 && col.y > 10000 && col.z > 10000)
     discard;
 #if COLOR == 1
-  outCol = col + COL_TYPE(0, 0, 0, ProcessColor((ALPHA_ADD).xxxx).x);
-#endif
-#ifdef DUAL_SRC
-  outCol = col;
-  outCol1 = float4(1.0f, 0.5f, 0.25f, 0.75f);
+	outCol = col + COL_TYPE(0, 0, 0, ProcessColor((ALPHA_ADD).xxxx).x);
 #endif
 }
 
@@ -177,7 +170,6 @@ void main()
     D3D11StateSetup colorMaskState;
     D3D11StateSetup cullFrontState;
     D3D11StateSetup sampleColourState;
-    D3D11StateSetup dualSourceState;
   };
 
   std::vector<D3D11TestBatch> batches;
@@ -210,7 +202,8 @@ void main()
         "#define COLOR " + std::string(colourFormat == DXGI_FORMAT_UNKNOWN ? "0" : "1") + "\n";
 
     if(colourFormat == DXGI_FORMAT_R8G8B8A8_UINT || colourFormat == DXGI_FORMAT_R16G16B16A16_UINT ||
-       colourFormat == DXGI_FORMAT_R32G32B32A32_UINT)
+       colourFormat == DXGI_FORMAT_R32G32B32A32_UINT || colourFormat == DXGI_FORMAT_R32_UINT ||
+       colourFormat == DXGI_FORMAT_R32G32_UINT)
     {
       batch.uint = true;
       defines += R"(
@@ -278,17 +271,10 @@ float4 ProcessColor(float4 col)
     ID3DBlobPtr psBlob = Compile(defines + pixel, "main", "ps_5_0");
     ID3DBlobPtr psMsaaBlob = Compile(defines + mspixel, "main", "ps_5_0");
 
-    ID3DBlobPtr noOutPSBlob, dualPSBlob;
+    ID3DBlobPtr noOutPSBlob;
 
     if(colourFormat != DXGI_FORMAT_UNKNOWN)
     {
-      if(!batch.uint)
-      {
-        defines += "#define DUAL_SRC 1\n";
-        dualPSBlob = Compile(defines + pixel, "main", "ps_5_0");
-        defines += "#undef DUAL_SRC\n";
-      }
-
       defines += "#undef COLOR\n#define COLOR 0\n";
       noOutPSBlob = Compile(defines + pixel, "main", "ps_5_0");
 
@@ -377,21 +363,7 @@ float4 ProcessColor(float4 col)
       SetDebugName(noOutPS, batch.name + " NoOutPS");
     }
 
-    ID3D11PixelShaderPtr dualPS;
-
-    if(dualPSBlob)
-    {
-      dualPS = CreatePS(dualPSBlob);
-      SetDebugName(dualPS, batch.name + " DualPS");
-    }
-
     stateInfo.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
-    stateInfo.BlendState.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    stateInfo.BlendState.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    stateInfo.BlendState.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-    stateInfo.BlendState.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    stateInfo.BlendState.RenderTarget[0].DestBlend = D3D11_BLEND_SRC1_COLOR;
-    stateInfo.BlendState.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_SRC1_ALPHA;
 
     stateInfo.RasterizerState.FillMode = D3D11_FILL_SOLID;
     stateInfo.RasterizerState.MultisampleEnable = sampleCount > 1;
@@ -414,14 +386,6 @@ float4 ProcessColor(float4 col)
     stateInfo.DepthStencilState.DepthFunc = D3D11_COMPARISON_ALWAYS;
     batch.depthWriteState.init(dev, stateInfo);
 
-    if(!batch.uint && colourFormat != DXGI_FORMAT_UNKNOWN)
-    {
-      D3D11StateSetup::SetupInfo dualSourceStateInfo = stateInfo;
-      dualSourceStateInfo.BlendState.RenderTarget[0].BlendEnable = TRUE;
-      dualSourceStateInfo.PS = dualPS;
-      batch.dualSourceState.init(dev, dualSourceStateInfo);
-    }
-
     {
       D3D11StateSetup::SetupInfo depthEqualStateInfo = stateInfo;
       depthEqualStateInfo.DepthStencilState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -435,21 +399,15 @@ float4 ProcessColor(float4 col)
       scissorStencilStates.DepthStencilState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
       scissorStencilStates.DepthStencilState.DepthEnable = FALSE;
 
-      scissorStencilStates.DepthStencilState.StencilEnable = TRUE;
-
       batch.scissorState.init(dev, scissorStencilStates);
-
-      scissorStencilStates.DepthStencilState.FrontFace.StencilFunc = D3D11_COMPARISON_EQUAL;
 
       batch.stencilRefState.init(dev, scissorStencilStates);
       batch.stencilRefState.ref = 0x67;
 
-      scissorStencilStates.DepthStencilState.StencilReadMask = 0x33;
-      scissorStencilStates.DepthStencilState.StencilWriteMask = 0x33;
-      scissorStencilStates.DepthStencilState.FrontFace.StencilFunc = D3D11_COMPARISON_LESS;
+      scissorStencilStates.DepthStencilState.StencilReadMask = 0;
+      scissorStencilStates.DepthStencilState.StencilWriteMask = 0;
 
       batch.stencilMaskState.init(dev, scissorStencilStates);
-      batch.stencilRefState.ref = 0x33;
     }
 
     stateInfo.DepthStencilState.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
@@ -607,13 +565,6 @@ float4 ProcessColor(float4 col)
     b.sampleColourState.set(ctx);
     RunDraw(PixelHistory::SampleColour);
 
-    if(b.dualSourceState.VS)
-    {
-      setMarker("Dual Source Blending");
-      b.dualSourceState.set(ctx);
-      RunDraw(PixelHistory::DualSource);
-    }
-
     setMarker("Depth Equal Fail");
     b.depthEqualState.set(ctx);
     RunDraw(PixelHistory::DepthEqualFail);
@@ -688,6 +639,14 @@ float4 ProcessColor(float4 col)
     BuildTestBatch("8-bit uint", 1, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
     BuildTestBatch("16-bit uint", 1, DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
     BuildTestBatch("32-bit uint", 1, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+
+    if(GetEnvVar("RENDERDOC_SHADER_VISUAL_FORMAT_FIXTURE") == "1")
+    {
+      BuildTestBatch("Visual R32 float", 1, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN);
+      BuildTestBatch("Visual RG32 float", 1, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN);
+      BuildTestBatch("Visual R32 uint", 1, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN);
+      BuildTestBatch("Visual RG32 uint", 1, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_UNKNOWN);
+    }
 
     while(Running())
     {

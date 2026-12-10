@@ -31,10 +31,12 @@
 #include <QToolButton>
 #include "Code/Interface/QRDInterface.h"
 #include "Code/QRDUtils.h"
+#include "Code/TranslationManager.h"
 #include "Code/pyrenderdoc/PythonContext.h"
 #include "Styles/StyleData.h"
 #include "Widgets/OrderedListEditor.h"
 #include "Widgets/ReplayOptionsSelector.h"
+#include "Windows/AI/AIAssistant.h"
 #include "CaptureDialog.h"
 #include "ConfigEditor.h"
 #include "ui_SettingsDialog.h"
@@ -45,6 +47,18 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
   ui->setupUi(this);
 
   m_Init = true;
+
+  // Store stable, untranslated values in itemData. Display strings can evolve independently and
+  // translated labels never leak into the persisted configuration.
+  ui->UILanguage->addItem(tr("Simplified Chinese"),
+                          TranslationManager::SimplifiedChineseSetting());
+  ui->UILanguage->addItem(tr("English"), TranslationManager::EnglishSetting());
+  ui->UILanguage->addItem(tr("Follow system language"), TranslationManager::SystemSetting());
+
+  const QString configuredLanguage =
+      TranslationManager::NormalizeSetting(m_Ctx.Config().UILanguage);
+  const int languageIndex = ui->UILanguage->findData(configuredLanguage);
+  ui->UILanguage->setCurrentIndex(languageIndex >= 0 ? languageIndex : 0);
 
   m_ReplayOptions = new ReplayOptionsSelector(m_Ctx, false, this);
 
@@ -139,6 +153,19 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
 
   ui->tabWidget->tabBar()->setVisible(false);
 
+  // AI connections belong in qrenderdoc's standard Settings surface. CreateBuiltinWindow keeps a
+  // newly-created assistant hidden (CaptureContext::setupDockWindow(..., true)); it does not open
+  // or switch tool windows. The assistant owns session-only credentials and provider lifecycle,
+  // while this dialog owns only the page widget's lifetime.
+  QWidget *assistantWidget = m_Ctx.CreateBuiltinWindow(lit("aiAssistant"));
+  if(assistantWidget)
+  {
+    AIAssistant *assistant = static_cast<AIAssistant *>(assistantWidget);
+    QWidget *aiPage = assistant->CreateSettingsPage(ui->tabWidget);
+    aiPage->setObjectName(lit("AIConnections"));
+    ui->tabWidget->addTab(aiPage, tr("AI"));
+  }
+
   for(int i = 0; i < ui->tabWidget->count(); i++)
     ui->pages->addItem(ui->tabWidget->tabText(i));
 
@@ -187,6 +214,7 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
 
   ui->deleteShaderTool->setEnabled(false);
   ui->editShaderTool->setEnabled(false);
+  ui->ShaderEditor_LanguageServer->setText(m_Ctx.Config().ShaderEditor_LanguageServer);
 
   ui->ExternalTool_RadeonGPUProfiler->setText(m_Ctx.Config().ExternalTool_RadeonGPUProfiler);
 
@@ -199,6 +227,8 @@ SettingsDialog::SettingsDialog(ICaptureContext &ctx, QWidget *parent)
   ui->TextureViewer_PerTexYFlip->setEnabled(ui->TextureViewer_PerTexSettings->isChecked());
 
   ui->AlwaysReplayLocally->setChecked(m_Ctx.Config().AlwaysReplayLocally);
+  ui->CaptureDialog_ShowMonitorScript->setChecked(m_Ctx.Config().CaptureDialog_ShowMonitorScript);
+  ui->CaptureDialog_ShowCustomInjectDLL->setChecked(m_Ctx.Config().CaptureDialog_ShowCustomInjectDLL);
 
   {
     const SDObject *getPaths = RENDERDOC_GetConfigSetting("DXBC.Debug.SearchDirPaths");
@@ -380,6 +410,26 @@ void SettingsDialog::focusItem(QString item)
   }
 
   qCritical() << "Couldn't find" << item << "to focus on settings dialog";
+}
+
+void SettingsDialog::focusPage(QString page)
+{
+  for(int i = 0; i < ui->tabWidget->count(); i++)
+  {
+    QWidget *widget = ui->tabWidget->widget(i);
+    if(widget->objectName().compare(page, Qt::CaseInsensitive) == 0 ||
+       ui->tabWidget->tabText(i).compare(page, Qt::CaseInsensitive) == 0)
+    {
+      ui->tabWidget->setCurrentIndex(i);
+      ui->pages->setCurrentRow(i);
+      if(page.compare(lit("AI"), Qt::CaseInsensitive) == 0 ||
+         page.compare(lit("AIConnections"), Qt::CaseInsensitive) == 0)
+        resize(qMax(width(), 880), qMax(height(), 620));
+      return;
+    }
+  }
+
+  qCritical() << "Couldn't find settings page" << page;
 }
 
 void SettingsDialog::on_pages_itemSelectionChanged()
@@ -566,6 +616,30 @@ void SettingsDialog::on_AlwaysReplayLocally_toggled(bool checked)
   m_Ctx.Config().AlwaysReplayLocally = ui->AlwaysReplayLocally->isChecked();
 
   m_Ctx.Config().Save();
+}
+
+void SettingsDialog::updateCaptureDialogOptionalSettings()
+{
+  if(!m_Ctx.HasCaptureDialog())
+    return;
+
+  CaptureDialog *captureDialog = qobject_cast<CaptureDialog *>(m_Ctx.GetCaptureDialog()->Widget());
+  if(captureDialog)
+    captureDialog->UpdateOptionalSettingsVisibility();
+}
+
+void SettingsDialog::on_CaptureDialog_ShowMonitorScript_toggled(bool checked)
+{
+  m_Ctx.Config().CaptureDialog_ShowMonitorScript = checked;
+  m_Ctx.Config().Save();
+  updateCaptureDialogOptionalSettings();
+}
+
+void SettingsDialog::on_CaptureDialog_ShowCustomInjectDLL_toggled(bool checked)
+{
+  m_Ctx.Config().CaptureDialog_ShowCustomInjectDLL = checked;
+  m_Ctx.Config().Save();
+  updateCaptureDialogOptionalSettings();
 }
 
 void SettingsDialog::on_analyticsAutoSubmit_toggled(bool checked)
@@ -857,6 +931,7 @@ void SettingsDialog::on_Python_DebugPyDirBrowse_clicked()
   QString dir = RDDialog::getExistingDirectory(this, tr("Choose location of debugpy module"),
                                                m_Ctx.Config().Python_DebugPyDir);
 
+  // i18n-ignore: Python module filename or VS Code executable name.
   if(!dir.isEmpty() && QDir(dir).exists() && QDir(dir).exists(lit("__init__.py")))
   {
     m_Ctx.Config().Python_DebugPyDir = dir;
@@ -868,6 +943,7 @@ void SettingsDialog::on_Python_DebugPyDirBrowse_clicked()
 
 void SettingsDialog::on_Python_DebugPyDir_textEdited(const QString &dir)
 {
+  // i18n-ignore: Python module filename or VS Code executable name.
   if((QDir(dir).exists() && QDir(dir).exists(lit("__init__.py"))) || dir.isEmpty())
     m_Ctx.Config().Python_DebugPyDir = dir;
 
@@ -876,8 +952,10 @@ void SettingsDialog::on_Python_DebugPyDir_textEdited(const QString &dir)
 
 void SettingsDialog::on_Python_VSCodePathBrowse_clicked()
 {
-  QString dir = RDDialog::getExecutableFileName(this, tr("Choose location of code executable"),
-                                                m_Ctx.Config().Python_VSCodePath, lit("code"));
+  QString dir = RDDialog::getExecutableFileName(
+      this, tr("Choose location of code executable"),
+      // i18n-ignore: Python module filename or VS Code executable name.
+      m_Ctx.Config().Python_VSCodePath, lit("code"));
 
   if(!dir.isEmpty() && QFileInfo(dir).isExecutable())
   {
@@ -995,6 +1073,13 @@ void SettingsDialog::on_ShaderViewer_FriendlyNaming_toggled(bool checked)
   RENDERDOC_SetConfigSetting("DXBC.Disassembly.FriendlyNaming")->data.basic.b = checked;
 
   RENDERDOC_SaveConfigSettings();
+}
+
+void SettingsDialog::on_ShaderEditor_LanguageServer_editingFinished()
+{
+  m_Ctx.Config().ShaderEditor_LanguageServer =
+      ui->ShaderEditor_LanguageServer->text().trimmed();
+  m_Ctx.Config().Save();
 }
 
 void SettingsDialog::addProcessor(const ShaderProcessingTool &tool)
@@ -1538,5 +1623,18 @@ void SettingsDialog::on_UIStyle_currentIndexChanged(int index)
     m_Ctx.Config().SetStyle();
   }
 
+  m_Ctx.Config().Save();
+}
+
+void SettingsDialog::on_UILanguage_currentIndexChanged(int index)
+{
+  if(m_Init || index < 0)
+    return;
+
+  const QString language = ui->UILanguage->itemData(index).toString();
+  if(language.isEmpty() || language == m_Ctx.Config().UILanguage)
+    return;
+
+  m_Ctx.Config().UILanguage = language;
   m_Ctx.Config().Save();
 }

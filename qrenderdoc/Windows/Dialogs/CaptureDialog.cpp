@@ -31,6 +31,7 @@
 #include "Code/QRDUtils.h"
 #include "Code/qprocessinfo.h"
 #include "Windows/Dialogs/EnvironmentEditor.h"
+#include "Windows/Dialogs/LiveCapture.h"
 #include "Windows/Dialogs/VirtualFileDialog.h"
 #include "Windows/MainWindow.h"
 #include "flowlayout/FlowLayout.h"
@@ -45,11 +46,19 @@ static QString GetDescription(const EnvironmentModification &env)
   QString ret;
 
   if(env.mod == EnvMod::Append)
-    ret = QFormatStr("Append %1 with %2 using %3").arg(env.name).arg(env.value).arg(ToQStr(env.sep));
+    ret = QCoreApplication::translate("CaptureDialog", "Append %1 with %2 using %3")
+              .arg(env.name)
+              .arg(env.value)
+              .arg(ToQDisplayStr(env.sep));
   else if(env.mod == EnvMod::Prepend)
-    ret = QFormatStr("Prepend %1 with %2 using %3").arg(env.name).arg(env.value).arg(ToQStr(env.sep));
+    ret = QCoreApplication::translate("CaptureDialog", "Prepend %1 with %2 using %3")
+              .arg(env.name)
+              .arg(env.value)
+              .arg(ToQDisplayStr(env.sep));
   else
-    ret = QFormatStr("Set %1 to %2").arg(env.name).arg(env.value);
+    ret = QCoreApplication::translate("CaptureDialog", "Set %1 to %2")
+              .arg(env.name)
+              .arg(env.value);
 
   return ret;
 }
@@ -218,6 +227,8 @@ CaptureDialog::CaptureDialog(ICaptureContext &ctx, OnCaptureMethod captureCallba
 
   SetSettings(CaptureSettings());
 
+  UpdateOptionalSettingsVisibility();
+
   UpdateGlobalHook();
 
   PopulateMostRecent();
@@ -252,8 +263,8 @@ void CaptureDialog::SetInjectMode(bool inject)
 
     fillProcessList();
 
-    ui->launch->setText(lit("Inject"));
-    this->setWindowTitle(lit("Inject into Process"));
+    ui->launch->setText(tr("Inject"));
+    this->setWindowTitle(tr("Inject into Process"));
   }
   else
   {
@@ -265,8 +276,8 @@ void CaptureDialog::SetInjectMode(bool inject)
 
     ui->globalGroup->setVisible(m_Ctx.Config().AllowGlobalHook);
 
-    ui->launch->setText(lit("Launch"));
-    this->setWindowTitle(lit("Launch Application"));
+    ui->launch->setText(tr("Launch"));
+    this->setWindowTitle(tr("Launch Application"));
   }
 }
 
@@ -469,8 +480,6 @@ void CaptureDialog::vulkanLayerWarn_mouseClick()
       auto regComplete = [this, admin]() {
         bool needReg = RENDERDOC_NeedVulkanLayerRegistration(NULL);
         ui->vulkanLayerWarn->setVisible(needReg);
-
-        (void)admin;
 
 #if !defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
         // can't alert the user on linux because the command might still be running - there's
@@ -753,6 +762,36 @@ void CaptureDialog::on_envVarEdit_clicked()
     SetEnvironmentModifications(envEditor.modifications());
 }
 
+void CaptureDialog::on_monitorScriptBrowse_clicked()
+{
+  QString initDir;
+  if(!ui->monitorScriptPath->text().isEmpty())
+    initDir = QFileInfo(ui->monitorScriptPath->text()).absolutePath();
+  else if(!ui->exePath->text().isEmpty())
+    initDir = QFileInfo(ui->exePath->text()).absolutePath();
+
+  QString filename = RDDialog::getOpenFileName(this, tr("Open Monitor Script"), initDir,
+                                               tr("Python Scripts (*.py);;All Files (*)"));
+
+  if(!filename.isEmpty())
+    ui->monitorScriptPath->setText(filename);
+}
+
+void CaptureDialog::on_customDllBrowse_clicked()
+{
+  QString initDir;
+  if(!ui->customDllPath->text().isEmpty())
+    initDir = QFileInfo(ui->customDllPath->text()).absolutePath();
+  else
+    initDir = QCoreApplication::applicationDirPath();    // same dir as qrenderdoc.exe / system_load.dll
+
+  QString filename = RDDialog::getOpenFileName(this, tr("Choose Custom Inject DLL"), initDir,
+                                               tr("DLL Files (*.dll);;All Files (*)"));
+
+  if(!filename.isEmpty())
+    ui->customDllPath->setText(filename);
+}
+
 void CaptureDialog::on_toggleGlobal_clicked()
 {
   if(!ui->toggleGlobal->isEnabled())
@@ -829,6 +868,12 @@ void CaptureDialog::on_toggleGlobal_clicked()
     QString exe = ui->exePath->text();
 
     QString capturefile = m_Ctx.TempCaptureFilename(QFileInfo(exe).baseName());
+
+    // Write monitor script to temp file for the target DLL to pick up
+    WritePendingMonitorScript();
+
+    // Set or clear the custom inject DLL path before enabling the global hook.
+    ApplyCustomInjectDLLSetting();
 
     ResultDetails success = RENDERDOC_StartGlobalHook(exe, capturefile, Settings().options);
 
@@ -948,6 +993,8 @@ void CaptureDialog::SetSettings(CaptureSettings settings)
     ui->queueFrameCap->setChecked(false);
   }
 
+  ui->monitorScriptPath->setText(settings.monitorScriptPath);
+
   if(settings.autoStart)
   {
     Launch();
@@ -985,6 +1032,8 @@ CaptureSettings CaptureDialog::Settings()
     ret.queuedFrameCap = (uint32_t)ui->queuedFrame->value();
     ret.numQueuedFrames = (uint32_t)ui->numFrames->value();
   }
+
+  ret.monitorScriptPath = ui->monitorScriptPath->text();
 
   return ret;
 }
@@ -1169,9 +1218,82 @@ void CaptureDialog::SetEnvironmentModifications(const rdcarray<EnvironmentModifi
   ui->envVar->setText(envModText);
 }
 
+void CaptureDialog::WritePendingMonitorScript()
+{
+  QString pendingPath = QDir::temp().filePath(lit("rdcmonitor_pending.py"));
+
+  // Always clean up any leftover pending file first
+  QFile::remove(pendingPath);
+
+  if(!m_Ctx.Config().CaptureDialog_ShowMonitorScript)
+    return;
+
+  QString scriptPath = ui->monitorScriptPath->text().trimmed();
+
+  if(scriptPath.isEmpty())
+    return;
+
+  QFile scriptFile(scriptPath);
+  if(!scriptFile.open(QIODevice::ReadOnly | QIODevice::Text))
+    return;
+
+  QByteArray content = scriptFile.readAll();
+  scriptFile.close();
+
+  QFile pendingFile(pendingPath);
+  if(pendingFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+  {
+    pendingFile.write(content);
+    pendingFile.close();
+  }
+}
+
+void CaptureDialog::ApplyCustomInjectDLLSetting()
+{
+  QString customDll;
+  if(m_Ctx.Config().CaptureDialog_ShowCustomInjectDLL)
+    customDll = ui->customDllPath->text().trimmed();
+
+  SDObject *setting = RENDERDOC_SetConfigSetting("Inject_CustomDLLPath");
+  if(setting)
+    setting->data.str = customDll.toUtf8().data();
+}
+
+void CaptureDialog::UpdateOptionalSettingsVisibility()
+{
+  const bool showMonitorScript = m_Ctx.Config().CaptureDialog_ShowMonitorScript;
+  ui->monitorScriptLabel->setVisible(showMonitorScript);
+  ui->monitorScriptPath->setVisible(showMonitorScript);
+  ui->monitorScriptBrowse->setVisible(showMonitorScript);
+
+  // Auto-discover the default script only when the feature is enabled.
+  if(showMonitorScript && ui->monitorScriptPath->text().isEmpty())
+  {
+    QString defaultScript =
+        QDir(QCoreApplication::applicationDirPath()).filePath(lit("rdcmonitor_autoload.py"));
+    if(QFileInfo::exists(defaultScript))
+      ui->monitorScriptPath->setText(defaultScript);
+  }
+
+  if(!showMonitorScript)
+    // i18n-ignore: Temporary API monitor script filename.
+    QFile::remove(QDir::temp().filePath(lit("rdcmonitor_pending.py")));
+
+  const bool showCustomInjectDLL = m_Ctx.Config().CaptureDialog_ShowCustomInjectDLL;
+  ui->customDllLabel->setVisible(showCustomInjectDLL);
+  ui->customDllPath->setVisible(showCustomInjectDLL);
+  ui->customDllBrowse->setVisible(showCustomInjectDLL);
+
+  if(!showCustomInjectDLL)
+    ApplyCustomInjectDLLSetting();
+}
+
 ICaptureConnection *CaptureDialog::Launch()
 {
   ICaptureConnection *ret = NULL;
+  WritePendingMonitorScript();
+  ApplyCustomInjectDLLSetting();
+
   if(IsInjectMode())
   {
     QModelIndexList sel = ui->processList->selectionModel()->selectedRows();
@@ -1191,6 +1313,16 @@ ICaptureConnection *CaptureDialog::Launch()
                          if(ui->queueFrameCap->isChecked())
                            live->QueueCapture((int)ui->queuedFrame->value(),
                                               (int)ui->numFrames->value());
+                         if(m_Ctx.Config().CaptureDialog_ShowMonitorScript)
+                         {
+                           QString scriptPath = ui->monitorScriptPath->text().trimmed();
+                           if(!scriptPath.isEmpty())
+                           {
+                             LiveCapture *capture = qobject_cast<LiveCapture *>(live->Widget());
+                             if(capture)
+                               capture->SetMonitorScriptPath(scriptPath);
+                           }
+                         }
                          ret = live;
                        });
     }
@@ -1266,6 +1398,16 @@ ICaptureConnection *CaptureDialog::Launch()
                         if(ui->queueFrameCap->isChecked())
                           live->QueueCapture((int)ui->queuedFrame->value(),
                                              (int)ui->numFrames->value());
+                        if(m_Ctx.Config().CaptureDialog_ShowMonitorScript)
+                        {
+                          QString scriptPath = ui->monitorScriptPath->text().trimmed();
+                          if(!scriptPath.isEmpty())
+                          {
+                            LiveCapture *capture = qobject_cast<LiveCapture *>(live->Widget());
+                            if(capture)
+                              capture->SetMonitorScriptPath(scriptPath);
+                          }
+                        }
                         ret = live;
                       });
   }

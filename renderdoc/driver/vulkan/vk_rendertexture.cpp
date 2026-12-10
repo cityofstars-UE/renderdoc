@@ -43,9 +43,19 @@ void VulkanReplay::CreateTexImageView(VkImage liveIm, const VulkanCreationInfo::
   {
     // if the type hint has changed, recreate the image views
 
-    // flush any pending commands that might use the old views
-    m_pDriver->SubmitCmds();
-    m_pDriver->FlushQ();
+    // A value-initialised TextureDisplayViews has no GPU objects to protect. In particular event
+    // snapshots normally arrive here with a normalised type cast, so unconditionally draining the
+    // queue would turn every first thumbnail presentation into a device-wide wait.
+    bool hasOldViews = false;
+    for(VkImageView view : views.views)
+      hasOldViews |= view != VK_NULL_HANDLE;
+
+    if(hasOldViews)
+    {
+      // flush any pending commands that might use the old views
+      m_pDriver->SubmitCmds();
+      m_pDriver->FlushQ();
+    }
 
     for(size_t i = 0; i < ARRAY_COUNT(views.views); i++)
     {
@@ -191,13 +201,6 @@ bool VulkanReplay::RenderTextureInternal(TextureDisplay cfg, const ImageState &i
   VulkanCreationInfo::Image &iminfo = m_pDriver->m_CreationInfo.m_Image[cfg.resourceId];
   TextureDisplayViews &texviews = m_TexRender.TextureViews[cfg.resourceId];
   VkImage liveIm = m_pDriver->GetResourceManager()->GetHandle<VkImage>(cfg.resourceId);
-
-  if(Is64BitFormat(imageInfo.format) &&
-     (IsUIntFormat(imageInfo.format) || IsSIntFormat(imageInfo.format)))
-  {
-    // 64-bit integer images can't be sampled or accurately displayed.
-    return true;
-  }
 
   CreateTexImageView(liveIm, iminfo, cfg.typeCast, texviews);
 

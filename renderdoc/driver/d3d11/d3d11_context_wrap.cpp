@@ -25,12 +25,14 @@
 
 #include "d3d11_context.h"
 #include "driver/dx/official/dxgi1_3.h"
+#include "replay/replay_timing.h"
 #include "strings/string_utils.h"
 #include "tinyfiledialogs/tinyfiledialogs.h"
 #include "d3d11_debug.h"
 #include "d3d11_renderstate.h"
 #include "d3d11_replay.h"
 #include "d3d11_resources.h"
+#include "d3d11_api_monitor.h"
 
 #ifndef DXGI_ERROR_INVALID_CALL
 #define DXGI_ERROR_INVALID_CALL MAKE_DXGI_HRESULT(1)
@@ -4212,6 +4214,11 @@ void WrappedID3D11DeviceContext::Draw(UINT VertexCount, UINT StartVertexLocation
 
   SERIALISE_TIME_CALL(m_pRealContext->Draw(VertexCount, StartVertexLocation));
 
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D11ApiMonitor::OnDraw(VertexCount, StartVertexLocation);
+#endif
+
   LatchSOProperties();
 
   if(IsActiveCapturing(m_State))
@@ -4461,7 +4468,8 @@ bool WrappedID3D11DeviceContext::Serialise_DrawIndexedInstancedIndirect(Serialis
           }
         }
 
-        AddEventResourceUsage(GetIDForDeviceChild(pBufferForArgs), ResourceUsage::Indirect);
+        m_ResourceUses[GetIDForDeviceChild(pBufferForArgs)].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Indirect));
       }
 
       action.customName = name;
@@ -4593,7 +4601,8 @@ bool WrappedID3D11DeviceContext::Serialise_DrawInstancedIndirect(SerialiserType 
           }
         }
 
-        AddEventResourceUsage(GetIDForDeviceChild(pBufferForArgs), ResourceUsage::Indirect);
+        m_ResourceUses[GetIDForDeviceChild(pBufferForArgs)].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Indirect));
       }
 
       action.customName = name;
@@ -5299,7 +5308,8 @@ bool WrappedID3D11DeviceContext::Serialise_DispatchIndirect(SerialiserType &ser,
           }
         }
 
-        AddEventResourceUsage(GetIDForDeviceChild(pBufferForArgs), ResourceUsage::Indirect);
+        m_ResourceUses[GetIDForDeviceChild(pBufferForArgs)].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Indirect));
       }
 
       action.customName = name;
@@ -5728,6 +5738,7 @@ bool WrappedID3D11DeviceContext::Serialise_Flush(SerialiserType &ser)
 {
   if(IsReplayingAndReading())
   {
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitSubmit);
     m_pRealContext->Flush();
   }
 
@@ -5814,12 +5825,12 @@ bool WrappedID3D11DeviceContext::Serialise_CopySubresourceRegion(
         {
           if(dstID == srcID)
           {
-            AddEventResourceUsage(dstID, ResourceUsage::Copy);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::Copy));
           }
           else
           {
-            AddEventResourceUsage(dstID, ResourceUsage::CopyDst);
-            AddEventResourceUsage(srcID, ResourceUsage::CopySrc);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
+            m_ResourceUses[srcID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopySrc));
           }
         }
       }
@@ -5964,12 +5975,12 @@ bool WrappedID3D11DeviceContext::Serialise_CopyResource(SerialiserType &ser,
         {
           if(dstID == srcID)
           {
-            AddEventResourceUsage(dstID, ResourceUsage::Copy);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::Copy));
           }
           else
           {
-            AddEventResourceUsage(dstID, ResourceUsage::CopyDst);
-            AddEventResourceUsage(srcID, ResourceUsage::CopySrc);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
+            m_ResourceUses[srcID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopySrc));
           }
         }
       }
@@ -5992,6 +6003,12 @@ void WrappedID3D11DeviceContext::CopyResource(ID3D11Resource *pDstResource,
 
   SERIALISE_TIME_CALL(
       m_pRealContext->CopyResource(UnwrapResource(pDstResource), UnwrapResource(pSrcResource)));
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D11ApiMonitor::OnCopyResource(GetIDForDeviceChild(pDstResource),
+                                    GetIDForDeviceChild(pSrcResource));
+#endif
 
   if(IsActiveCapturing(m_State))
   {
@@ -6105,6 +6122,12 @@ void WrappedID3D11DeviceContext::UpdateSubresource(ID3D11Resource *pDstResource,
 
   SERIALISE_TIME_CALL(m_pRealContext->UpdateSubresource(
       UnwrapResource(pDstResource), DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch));
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D11ApiMonitor::OnUpdateSubresource(GetIDForDeviceChild(pDstResource), DstSubresource,
+                                         pDstBox, SrcRowPitch, SrcDepthPitch);
+#endif
 
   if(pDstBox && m_NeedUpdateSubWorkaround && GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
   {
@@ -6399,12 +6422,12 @@ bool WrappedID3D11DeviceContext::Serialise_CopyStructureCount(SerialiserType &se
       {
         if(dstID == srcID)
         {
-          AddEventResourceUsage(dstID, ResourceUsage::Copy);
+          m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::Copy));
         }
         else
         {
-          AddEventResourceUsage(dstID, ResourceUsage::CopyDst);
-          AddEventResourceUsage(srcID, ResourceUsage::CopySrc);
+          m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
+          m_ResourceUses[srcID].push_back(EventUsage(m_CurEventID, ResourceUsage::CopySrc));
         }
       }
 
@@ -6514,12 +6537,12 @@ bool WrappedID3D11DeviceContext::Serialise_ResolveSubresource(SerialiserType &se
         {
           if(dstID == srcID)
           {
-            AddEventResourceUsage(dstID, ResourceUsage::Resolve);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::Resolve));
           }
           else
           {
-            AddEventResourceUsage(dstID, ResourceUsage::ResolveDst);
-            AddEventResourceUsage(srcID, ResourceUsage::ResolveSrc);
+            m_ResourceUses[dstID].push_back(EventUsage(m_CurEventID, ResourceUsage::ResolveDst));
+            m_ResourceUses[srcID].push_back(EventUsage(m_CurEventID, ResourceUsage::ResolveSrc));
           }
         }
       }
@@ -6590,7 +6613,10 @@ bool WrappedID3D11DeviceContext::Serialise_GenerateMips(SerialiserType &ser,
           (WrappedID3D11ShaderResourceView1 *)pShaderResourceView;
 
       if(view)
-        AddEventResourceUsage(view->GetResourceResID(), ResourceUsage::GenMips);
+      {
+        m_ResourceUses[view->GetResourceResID()].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::GenMips));
+      }
 
       AddEvent();
 
@@ -6748,7 +6774,8 @@ bool WrappedID3D11DeviceContext::Serialise_ClearRenderTargetView(
 
       if(view)
       {
-        AddEventResourceUsage(view->GetResourceResID(), ResourceUsage::Clear);
+        m_ResourceUses[view->GetResourceResID()].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Clear));
         action.copyDestination = view->GetResourceResID();
         D3D11_RENDER_TARGET_VIEW_DESC viewDesc;
         view->GetDesc(&viewDesc);
@@ -6829,7 +6856,8 @@ bool WrappedID3D11DeviceContext::Serialise_ClearUnorderedAccessViewUint(
 
       if(view)
       {
-        AddEventResourceUsage(view->GetResourceResID(), ResourceUsage::Clear);
+        m_ResourceUses[view->GetResourceResID()].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Clear));
         action.copyDestination = view->GetResourceResID();
         action.copyDestinationSubresource = Subresource();
       }
@@ -6906,7 +6934,8 @@ bool WrappedID3D11DeviceContext::Serialise_ClearUnorderedAccessViewFloat(
 
       if(view)
       {
-        AddEventResourceUsage(view->GetResourceResID(), ResourceUsage::Clear);
+        m_ResourceUses[view->GetResourceResID()].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Clear));
         action.copyDestination = view->GetResourceResID();
         action.copyDestinationSubresource = Subresource();
       }
@@ -6989,7 +7018,8 @@ bool WrappedID3D11DeviceContext::Serialise_ClearDepthStencilView(
 
       if(view)
       {
-        AddEventResourceUsage(view->GetResourceResID(), ResourceUsage::Clear);
+        m_ResourceUses[view->GetResourceResID()].push_back(
+            EventUsage(m_CurEventID, ResourceUsage::Clear));
         action.copyDestination = view->GetResourceResID();
         D3D11_DEPTH_STENCIL_VIEW_DESC viewDesc;
         view->GetDesc(&viewDesc);
@@ -8058,7 +8088,7 @@ bool WrappedID3D11DeviceContext::Serialise_Unmap(SerialiserType &ser, ID3D11Reso
     {
       RecordUpdateStats(pResource, diffEnd - diffStart, false);
 
-      AddEventResourceUsage(mapIdx.resource, ResourceUsage::CPUWrite);
+      m_ResourceUses[mapIdx.resource].push_back(EventUsage(m_CurEventID, ResourceUsage::CPUWrite));
     }
 
     if(diffStart >= diffEnd)

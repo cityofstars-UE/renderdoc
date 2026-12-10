@@ -470,6 +470,7 @@ struct SDObjectData
   SDObjectData &operator=(const SDObjectData &other) = delete;
 
 private:
+  friend struct ReplayStructuredMemoryAudit;
   friend struct SDObject;
   friend struct SDChunk;
 
@@ -707,7 +708,7 @@ returned.
 
 :param str childName: The name to search for.
 :return: A reference to the child object if found, or ``None`` if not.
-:rtype: Optional[SDObject]
+:rtype: SDObject
 )");
   inline SDObject *FindChild(const rdcstr &childName)
   {
@@ -724,7 +725,7 @@ The order of the search is not guaranteed, so care should be taken when the name
 
 :param str childName: The name to search for.
 :return: A reference to the child object if found, or ``None`` if not.
-:rtype: Optional[SDObject]
+:rtype: SDObject
 )");
   inline SDObject *FindChildRecursively(const rdcstr &childName)
   {
@@ -801,7 +802,7 @@ manipulated by key path exclusively or not at all.
 
 :param str keyPath: The key path to search for and return.
 :return: Whether or not a child exists at the given key path
-:rtype: Optional[SDObject]
+:rtype: SDObject
 )");
   inline const SDObject *FindChildByKeyPath(const rdcstr &keyPath) const
   {
@@ -868,7 +869,7 @@ returned.
 
 :param int index: The index to look up.
 :return: A reference to the child object if valid, or ``None`` if not.
-:rtype: Optional[SDObject]
+:rtype: SDObject
 )");
   inline SDObject *GetChild(size_t index)
   {
@@ -884,7 +885,7 @@ returned.
   DOCUMENT(R"(Get the parent of this object. If this object has no parent, ``None`` is returned.
 
 :return: A reference to the parent object if valid, or ``None`` if not.
-:rtype: Optional[SDObject]
+:rtype: SDObject
 )");
   inline SDObject *GetParent() { return m_Parent; }
 #if !defined(SWIG)
@@ -1213,6 +1214,7 @@ protected:
 
 private:
   SDObject *m_Parent = NULL;
+  friend struct ReplayStructuredMemoryAudit;
   mutable LazyArrayData *m_Lazy = NULL;
 
   // object serialisers need to be able to set the parent pointer. This is only for proxying really

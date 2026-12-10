@@ -64,7 +64,7 @@ Example code:
     if(rdoc_api) rdoc_api->StartFrameCapture(NULL, NULL);
 
     // Your rendering should happen here
-    
+
     // stop the capture
     if(rdoc_api) rdoc_api->EndFrameCapture(NULL, NULL);
 
@@ -74,7 +74,7 @@ API versioning
 .. cpp:enum:: RENDERDOC_Version
 
     This enum defines the versions of this API, if you have a new header it may define API versions newer than the version of RenderDoc you are running.
-    
+
     Version numbers follow `semantic versioning <http://semver.org>`_ which means the implementation returned may have a higher minor and/or patch version than requested: New patch versions are identical and backwards compatible in functionality. New minor versions add new functionality in a backwards compatible way.
 
     e.g. It is safe to request API version 1.1.0 and use it as if it were 1.1.0, even if the actual implementation is 1.5.0
@@ -82,7 +82,7 @@ API versioning
 .. cpp:function:: void GetAPIVersion(int *major, int *minor, int *patch)
 
     This function returns the actual API version of the implementation returned, which may be higher than the version requested
-    
+
     :param int* major: will be filled with the major version of the implementation's version.
     :param int* minor: will be filled with the minor version of the implementation's version.
     :param int* patch: which will be filled with the patch version of the implementation's version.
@@ -300,7 +300,7 @@ Capture options
 
     :param const char* filePath: specifies the path to the capture file to set comments in, as UTF-8 null-terminated string. If this path is ``NULL`` or an empty string, the most recent capture file that has been created will be used.
     :param const char* comments: specifies the comments to set in the capture file, as UTF-8 null-terminated string.
-    
+
     .. note::
 
         Added in API version 1.2.0
@@ -525,7 +525,7 @@ This functionality was all added in API version 1.7.0
 .. cpp:function:: uint32_t SetObjectAnnotation(RENDERDOC_DevicePointer device, void* object, const char *key, RENDERDOC_AnnotationType valueType, uint32_t valueVectorWidth, const RENDERDOC_AnnotationValue* value)
 
     This function allows associating custom rich annotations with API objects. These annotations can be examined in the :doc:`window/resource_inspector`.
-    
+
     See the :doc:`window/annotation_viewer` documentation for more detailed information on the annotation system.
 
     :param RENDERDOC_DevicePointer device: is a handle to the API :cpp:type:`'device' object <RENDERDOC_DevicePointer>` that will be set active. May be ``NULL`` to wildcard match.

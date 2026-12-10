@@ -94,7 +94,8 @@ void CheckHook()
   if(exepath)
   {
     // no memset :).
-    SecureZeroMemory(exepath, exepathLen);
+    for(int i = 0; i < exepathLen; i++)
+      exepath[i] = 0;
 
     GetModuleFileNameW(NULL, exepath, exepathLen - 1);
 

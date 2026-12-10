@@ -552,6 +552,23 @@ void D3D12Descriptor::CopyFrom(const D3D12Descriptor &src)
   data.samp.idx = index;
 }
 
+bool D3D12Descriptor::ContentsEqual(const D3D12Descriptor &src) const
+{
+  // Undefined slots may not have a corresponding initialised native descriptor.
+  if(GetType() == D3D12DescriptorType::Undefined ||
+     src.GetType() == D3D12DescriptorType::Undefined)
+    return false;
+
+  D3D12Descriptor normalised;
+  memcpy(&normalised, &src, sizeof(normalised));
+  normalised.data.samp.heap = data.samp.heap;
+  normalised.data.samp.idx = data.samp.idx;
+
+  // Include every payload byte, including resource/counter IDs and unused union storage. Differing
+  // padding can only reject an otherwise redundant update; it must never broaden equivalence.
+  return memcmp(this, &normalised, sizeof(normalised)) == 0;
+}
+
 void D3D12Descriptor::GetRefIDs(ResourceId &id, ResourceId &id2, FrameRefType &ref)
 {
   id = ResourceId();
@@ -2836,8 +2853,8 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PatchShaderTableCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PatchShaderTableCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -2864,8 +2881,8 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
 
     SAFE_RELEASE(shader);
 
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_CopyShaderTableCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_CopyShaderTableCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -2980,7 +2997,7 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PrepareRayIndirectExecuteCS",
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PrepareRayIndirectExecuteCS",
                                D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
@@ -3121,7 +3138,7 @@ void D3D12RTManager::InitTLASInstanceCopyingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PrepareTLASCopyIndirectExecuteCS",
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PrepareTLASCopyIndirectExecuteCS",
                                D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
@@ -3149,8 +3166,8 @@ void D3D12RTManager::InitTLASInstanceCopyingResources()
 
     SAFE_RELEASE(shader);
 
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_CopyBLASInstanceCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_CopyBLASInstanceCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -3258,7 +3275,7 @@ void D3D12RTManager::InitReplayBlasPatchingResources()
       // PipelineState
       ID3DBlob *shader = NULL;
       rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-      shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PatchAccStructAddressCS",
+      shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PatchAccStructAddressCS",
                                  D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
       if(shader)
@@ -3658,7 +3675,17 @@ void D3D12ResourceManager::ResolveDeferredWrappers()
   }
 
   for(ID3D12DeviceChild *wrapper : wrappers)
-    AddWrapper(wrapper, Unwrap(wrapper));
+  {
+    ID3D12DeviceChild *real = Unwrap(wrapper);
+    if(real)
+    {
+      AddWrapper(wrapper, real);
+    }
+    else
+    {
+      RDCWARN("ResolveDeferredWrappers: skipping wrapper with NULL real object (failed PSO creation?)");
+    }
+  }
 }
 
 void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,

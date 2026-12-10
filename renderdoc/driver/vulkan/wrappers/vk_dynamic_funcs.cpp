@@ -44,27 +44,33 @@ bool WrappedVulkan::Serialise_vkCmdSetViewport(SerialiserType &ser, VkCommandBuf
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicViewport] = true;
+          renderstate.dynamicStates[VkDynamicViewport] = true;
 
-        if(renderstate.views.size() < firstViewport + viewportCount)
-          renderstate.views.resize(firstViewport + viewportCount);
+          if(renderstate.views.size() < firstViewport + viewportCount)
+            renderstate.views.resize(firstViewport + viewportCount);
 
-        for(uint32_t i = 0; i < viewportCount; i++)
-          renderstate.views[firstViewport + i] = pViewports[i];
+          for(uint32_t i = 0; i < viewportCount; i++)
+            renderstate.views[firstViewport + i] = pViewports[i];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetViewport(Unwrap(commandBuffer), firstViewport, viewportCount, pViewports);
-    }
   }
 
   return true;
@@ -110,22 +116,28 @@ bool WrappedVulkan::Serialise_vkCmdSetViewportWithCount(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicViewportCount] = true;
+          renderstate.dynamicStates[VkDynamicViewportCount] = true;
 
-        renderstate.views.assign(pViewports, viewportCount);
+          renderstate.views.assign(pViewports, viewportCount);
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetViewportWithCount(Unwrap(commandBuffer), viewportCount, pViewports);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetViewportWithCount(Unwrap(commandBuffer), viewportCount, pViewports);
   }
 
   return true;
@@ -170,26 +182,32 @@ bool WrappedVulkan::Serialise_vkCmdSetScissor(SerialiserType &ser, VkCommandBuff
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicScissor] = true;
+          renderstate.dynamicStates[VkDynamicScissor] = true;
 
-        if(renderstate.scissors.size() < firstScissor + scissorCount)
-          renderstate.scissors.resize(firstScissor + scissorCount);
+          if(renderstate.scissors.size() < firstScissor + scissorCount)
+            renderstate.scissors.resize(firstScissor + scissorCount);
 
-        for(uint32_t i = 0; i < scissorCount; i++)
-          renderstate.scissors[firstScissor + i] = pScissors[i];
+          for(uint32_t i = 0; i < scissorCount; i++)
+            renderstate.scissors[firstScissor + i] = pScissors[i];
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetScissor(Unwrap(commandBuffer), firstScissor, scissorCount, pScissors);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetScissor(Unwrap(commandBuffer), firstScissor, scissorCount, pScissors);
   }
 
   return true;
@@ -235,22 +253,28 @@ bool WrappedVulkan::Serialise_vkCmdSetScissorWithCount(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicScissorCount] = true;
+          renderstate.dynamicStates[VkDynamicScissorCount] = true;
 
-        renderstate.scissors.assign(pScissors, scissorCount);
+          renderstate.scissors.assign(pScissors, scissorCount);
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetScissorWithCount(Unwrap(commandBuffer), scissorCount, pScissors);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetScissorWithCount(Unwrap(commandBuffer), scissorCount, pScissors);
   }
 
   return true;
@@ -292,21 +316,27 @@ bool WrappedVulkan::Serialise_vkCmdSetLineWidth(SerialiserType &ser, VkCommandBu
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLineWidth] = true;
-        renderstate.lineWidth = lineWidth;
+          renderstate.dynamicStates[VkDynamicLineWidth] = true;
+          renderstate.lineWidth = lineWidth;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetLineWidth(Unwrap(commandBuffer), lineWidth);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetLineWidth(Unwrap(commandBuffer), lineWidth);
   }
 
   return true;
@@ -349,35 +379,41 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthBias(SerialiserType &ser, VkCommandBu
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthBias] = true;
+          renderstate.dynamicStates[VkDynamicDepthBias] = true;
 
-        renderstate.bias.depth = depthBias;
-        renderstate.bias.biasclamp = depthBiasClamp;
-        renderstate.bias.slope = slopeScaledDepthBias;
+          renderstate.bias.depth = depthBias;
+          renderstate.bias.biasclamp = depthBiasClamp;
+          renderstate.bias.slope = slopeScaledDepthBias;
 
-        // Calling this function is equivalent to calling vkCmdSetDepthBias2EXT without a
-        // VkDepthBiasRepresentationInfoEXT in the pNext chain of VkDepthBiasInfoEXT.
-        // +
-        // If pNext does not contain a VkDepthBiasRepresentationInfoEXT structure, then this
-        // command is equivalent to including a VkDepthBiasRepresentationInfoEXT with
-        // depthBiasExact set to VK_FALSE and depthBiasRepresentation set to
-        // VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT.
-        renderstate.bias.exact = false;
-        renderstate.bias.repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+          // Calling this function is equivalent to calling vkCmdSetDepthBias2EXT without a
+          // VkDepthBiasRepresentationInfoEXT in the pNext chain of VkDepthBiasInfoEXT.
+          // +
+          // If pNext does not contain a VkDepthBiasRepresentationInfoEXT structure, then this
+          // command is equivalent to including a VkDepthBiasRepresentationInfoEXT with
+          // depthBiasExact set to VK_FALSE and depthBiasRepresentation set to
+          // VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT.
+          renderstate.bias.exact = false;
+          renderstate.bias.repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetDepthBias(Unwrap(commandBuffer), depthBias, depthBiasClamp, slopeScaledDepthBias);
-    }
   }
 
   return true;
@@ -421,22 +457,28 @@ bool WrappedVulkan::Serialise_vkCmdSetBlendConstants(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicBlendConstants] = true;
+          renderstate.dynamicStates[VkDynamicBlendConstants] = true;
 
-        memcpy(renderstate.blendConst, blendConst, sizeof(renderstate.blendConst));
+          memcpy(renderstate.blendConst, blendConst, sizeof(renderstate.blendConst));
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetBlendConstants(Unwrap(commandBuffer), blendConst);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetBlendConstants(Unwrap(commandBuffer), blendConst);
   }
 
   return true;
@@ -477,23 +519,29 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthBounds(SerialiserType &ser, VkCommand
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthBounds] = true;
+          renderstate.dynamicStates[VkDynamicDepthBounds] = true;
 
-        renderstate.mindepth = minDepthBounds;
-        renderstate.maxdepth = maxDepthBounds;
+          renderstate.mindepth = minDepthBounds;
+          renderstate.maxdepth = maxDepthBounds;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthBounds(Unwrap(commandBuffer), minDepthBounds, maxDepthBounds);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthBounds(Unwrap(commandBuffer), minDepthBounds, maxDepthBounds);
   }
 
   return true;
@@ -538,25 +586,31 @@ bool WrappedVulkan::Serialise_vkCmdSetStencilCompareMask(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicStencilCompareMask] = true;
+          renderstate.dynamicStates[VkDynamicStencilCompareMask] = true;
 
-        if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
-          renderstate.front.compare = compareMask;
-        if(faceMask & VK_STENCIL_FACE_BACK_BIT)
-          renderstate.back.compare = compareMask;
+          if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
+            renderstate.front.compare = compareMask;
+          if(faceMask & VK_STENCIL_FACE_BACK_BIT)
+            renderstate.back.compare = compareMask;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetStencilCompareMask(Unwrap(commandBuffer), faceMask, compareMask);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetStencilCompareMask(Unwrap(commandBuffer), faceMask, compareMask);
   }
 
   return true;
@@ -601,25 +655,31 @@ bool WrappedVulkan::Serialise_vkCmdSetStencilWriteMask(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicStencilWriteMask] = true;
+          renderstate.dynamicStates[VkDynamicStencilWriteMask] = true;
 
-        if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
-          renderstate.front.write = writeMask;
-        if(faceMask & VK_STENCIL_FACE_BACK_BIT)
-          renderstate.back.write = writeMask;
+          if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
+            renderstate.front.write = writeMask;
+          if(faceMask & VK_STENCIL_FACE_BACK_BIT)
+            renderstate.back.write = writeMask;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetStencilWriteMask(Unwrap(commandBuffer), faceMask, writeMask);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetStencilWriteMask(Unwrap(commandBuffer), faceMask, writeMask);
   }
 
   return true;
@@ -664,25 +724,31 @@ bool WrappedVulkan::Serialise_vkCmdSetStencilReference(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicStencilReference] = true;
+          renderstate.dynamicStates[VkDynamicStencilReference] = true;
 
-        if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
-          renderstate.front.ref = reference;
-        if(faceMask & VK_STENCIL_FACE_BACK_BIT)
-          renderstate.back.ref = reference;
+          if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
+            renderstate.front.ref = reference;
+          if(faceMask & VK_STENCIL_FACE_BACK_BIT)
+            renderstate.back.ref = reference;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetStencilReference(Unwrap(commandBuffer), faceMask, reference);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetStencilReference(Unwrap(commandBuffer), faceMask, reference);
   }
 
   return true;
@@ -725,25 +791,31 @@ bool WrappedVulkan::Serialise_vkCmdSetSampleLocationsEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicSampleLocationsEXT] = true;
+          renderstate.dynamicStates[VkDynamicSampleLocationsEXT] = true;
 
-        renderstate.sampleLocations.locations.assign(sampleInfo.pSampleLocations,
-                                                     sampleInfo.sampleLocationsCount);
-        renderstate.sampleLocations.gridSize = sampleInfo.sampleLocationGridSize;
-        renderstate.sampleLocations.sampleCount = sampleInfo.sampleLocationsPerPixel;
+          renderstate.sampleLocations.locations.assign(sampleInfo.pSampleLocations,
+                                                       sampleInfo.sampleLocationsCount);
+          renderstate.sampleLocations.gridSize = sampleInfo.sampleLocationGridSize;
+          renderstate.sampleLocations.sampleCount = sampleInfo.sampleLocationsPerPixel;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetSampleLocationsEXT(Unwrap(commandBuffer), &sampleInfo);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetSampleLocationsEXT(Unwrap(commandBuffer), &sampleInfo);
   }
 
   return true;
@@ -790,28 +862,34 @@ bool WrappedVulkan::Serialise_vkCmdSetDiscardRectangleEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDiscardRectangleEXT] = true;
+          renderstate.dynamicStates[VkDynamicDiscardRectangleEXT] = true;
 
-        if(renderstate.discardRectangles.size() < firstDiscardRectangle + discardRectangleCount)
-          renderstate.discardRectangles.resize(firstDiscardRectangle + discardRectangleCount);
+          if(renderstate.discardRectangles.size() < firstDiscardRectangle + discardRectangleCount)
+            renderstate.discardRectangles.resize(firstDiscardRectangle + discardRectangleCount);
 
-        for(uint32_t i = 0; i < discardRectangleCount; i++)
-          renderstate.discardRectangles[firstDiscardRectangle + i] = pDiscardRectangles[i];
+          for(uint32_t i = 0; i < discardRectangleCount; i++)
+            renderstate.discardRectangles[firstDiscardRectangle + i] = pDiscardRectangles[i];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetDiscardRectangleEXT(Unwrap(commandBuffer), firstDiscardRectangle,
                                       discardRectangleCount, pDiscardRectangles);
-    }
   }
 
   return true;
@@ -859,26 +937,32 @@ bool WrappedVulkan::Serialise_vkCmdSetLineStipple(SerialiserType &ser, VkCommand
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLineStipple] = true;
+          renderstate.dynamicStates[VkDynamicLineStipple] = true;
 
-        renderstate.stippleFactor = lineStippleFactor;
-        renderstate.stipplePattern = lineStipplePattern;
+          renderstate.stippleFactor = lineStippleFactor;
+          renderstate.stipplePattern = lineStipplePattern;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
-      // this could be the EXT function, we handle either one in our dispatch tables and assign to the
-      // other since it's a straight promotion. This allows us to share implementation between the two
+    // this could be the EXT function, we handle either one in our dispatch tables and assign to the
+    // other since it's a straight promotion. This allows us to share implementation between the two
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetLineStipple(Unwrap(commandBuffer), lineStippleFactor, lineStipplePattern);
-    }
   }
 
   return true;
@@ -932,22 +1016,28 @@ bool WrappedVulkan::Serialise_vkCmdSetCullMode(SerialiserType &ser, VkCommandBuf
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicCullMode] = true;
+          renderstate.dynamicStates[VkDynamicCullMode] = true;
 
-        renderstate.cullMode = cullMode;
+          renderstate.cullMode = cullMode;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetCullMode(Unwrap(commandBuffer), cullMode);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetCullMode(Unwrap(commandBuffer), cullMode);
   }
 
   return true;
@@ -987,22 +1077,28 @@ bool WrappedVulkan::Serialise_vkCmdSetFrontFace(SerialiserType &ser, VkCommandBu
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicFrontFace] = true;
+          renderstate.dynamicStates[VkDynamicFrontFace] = true;
 
-        renderstate.frontFace = frontFace;
+          renderstate.frontFace = frontFace;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetFrontFace(Unwrap(commandBuffer), frontFace);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetFrontFace(Unwrap(commandBuffer), frontFace);
   }
 
   return true;
@@ -1043,22 +1139,32 @@ bool WrappedVulkan::Serialise_vkCmdSetPrimitiveTopology(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicPrimitiveTopology] = true;
+          renderstate.dynamicStates[VkDynamicPrimitiveTopology] = true;
 
-        renderstate.primitiveTopology = primitiveTopology;
+          renderstate.primitiveTopology = primitiveTopology;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetPrimitiveTopology(Unwrap(commandBuffer), primitiveTopology);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+    else
+    {
+      m_BakedCmdBufferInfo[m_LastCmdBufferID].state.primitiveTopology = primitiveTopology;
+    }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetPrimitiveTopology(Unwrap(commandBuffer), primitiveTopology);
   }
 
   return true;
@@ -1101,22 +1207,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthTestEnable(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthTestEnable] = true;
+          renderstate.dynamicStates[VkDynamicDepthTestEnable] = true;
 
-        renderstate.depthTestEnable = depthTestEnable;
+          renderstate.depthTestEnable = depthTestEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthTestEnable(Unwrap(commandBuffer), depthTestEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthTestEnable(Unwrap(commandBuffer), depthTestEnable);
   }
 
   return true;
@@ -1158,22 +1270,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthWriteEnable(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthWriteEnable] = true;
+          renderstate.dynamicStates[VkDynamicDepthWriteEnable] = true;
 
-        renderstate.depthWriteEnable = depthWriteEnable;
+          renderstate.depthWriteEnable = depthWriteEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthWriteEnable(Unwrap(commandBuffer), depthWriteEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthWriteEnable(Unwrap(commandBuffer), depthWriteEnable);
   }
 
   return true;
@@ -1215,22 +1333,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthCompareOp(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthCompareOp] = true;
+          renderstate.dynamicStates[VkDynamicDepthCompareOp] = true;
 
-        renderstate.depthCompareOp = depthCompareOp;
+          renderstate.depthCompareOp = depthCompareOp;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthCompareOp(Unwrap(commandBuffer), depthCompareOp);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthCompareOp(Unwrap(commandBuffer), depthCompareOp);
   }
 
   return true;
@@ -1272,22 +1396,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthBoundsTestEnable(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthBoundsTestEnable] = true;
+          renderstate.dynamicStates[VkDynamicDepthBoundsTestEnable] = true;
 
-        renderstate.depthBoundsTestEnable = depthBoundsTestEnable;
+          renderstate.depthBoundsTestEnable = depthBoundsTestEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthBoundsTestEnable(Unwrap(commandBuffer), depthBoundsTestEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthBoundsTestEnable(Unwrap(commandBuffer), depthBoundsTestEnable);
   }
 
   return true;
@@ -1330,22 +1460,28 @@ bool WrappedVulkan::Serialise_vkCmdSetStencilTestEnable(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicStencilTestEnable] = true;
+          renderstate.dynamicStates[VkDynamicStencilTestEnable] = true;
 
-        renderstate.stencilTestEnable = stencilTestEnable;
+          renderstate.stencilTestEnable = stencilTestEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetStencilTestEnable(Unwrap(commandBuffer), stencilTestEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetStencilTestEnable(Unwrap(commandBuffer), stencilTestEnable);
   }
 
   return true;
@@ -1393,36 +1529,42 @@ bool WrappedVulkan::Serialise_vkCmdSetStencilOp(SerialiserType &ser, VkCommandBu
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
-
-        renderstate.dynamicStates[VkDynamicStencilOp] = true;
-
-        if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
         {
-          renderstate.front.failOp = failOp;
-          renderstate.front.passOp = passOp;
-          renderstate.front.depthFailOp = depthFailOp;
-          renderstate.front.compareOp = compareOp;
-        }
-        if(faceMask & VK_STENCIL_FACE_BACK_BIT)
-        {
-          renderstate.back.failOp = failOp;
-          renderstate.back.passOp = passOp;
-          renderstate.back.depthFailOp = depthFailOp;
-          renderstate.back.compareOp = compareOp;
+          VulkanRenderState &renderstate = GetCmdRenderState();
+
+          renderstate.dynamicStates[VkDynamicStencilOp] = true;
+
+          if(faceMask & VK_STENCIL_FACE_FRONT_BIT)
+          {
+            renderstate.front.failOp = failOp;
+            renderstate.front.passOp = passOp;
+            renderstate.front.depthFailOp = depthFailOp;
+            renderstate.front.compareOp = compareOp;
+          }
+          if(faceMask & VK_STENCIL_FACE_BACK_BIT)
+          {
+            renderstate.back.failOp = failOp;
+            renderstate.back.passOp = passOp;
+            renderstate.back.depthFailOp = depthFailOp;
+            renderstate.back.compareOp = compareOp;
+          }
         }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetStencilOp(Unwrap(commandBuffer), faceMask, failOp, passOp, depthFailOp, compareOp);
-    }
   }
 
   return true;
@@ -1469,23 +1611,29 @@ bool WrappedVulkan::Serialise_vkCmdSetColorWriteEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicColorWriteEXT] = true;
+          renderstate.dynamicStates[VkDynamicColorWriteEXT] = true;
 
-        renderstate.colorWriteEnable.assign(pColorWriteEnables, attachmentCount);
+          renderstate.colorWriteEnable.assign(pColorWriteEnables, attachmentCount);
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetColorWriteEnableEXT(Unwrap(commandBuffer), attachmentCount, pColorWriteEnables);
-    }
   }
 
   return true;
@@ -1530,22 +1678,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthBiasEnable(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthBiasEnable] = true;
+          renderstate.dynamicStates[VkDynamicDepthBiasEnable] = true;
 
-        renderstate.depthBiasEnable = depthBiasEnable;
+          renderstate.depthBiasEnable = depthBiasEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthBiasEnable(Unwrap(commandBuffer), depthBiasEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthBiasEnable(Unwrap(commandBuffer), depthBiasEnable);
   }
 
   return true;
@@ -1586,22 +1740,28 @@ bool WrappedVulkan::Serialise_vkCmdSetLogicOpEXT(SerialiserType &ser, VkCommandB
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLogicOpEXT] = true;
+          renderstate.dynamicStates[VkDynamicLogicOpEXT] = true;
 
-        renderstate.logicOp = logicOp;
+          renderstate.logicOp = logicOp;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetLogicOpEXT(Unwrap(commandBuffer), logicOp);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetLogicOpEXT(Unwrap(commandBuffer), logicOp);
   }
 
   return true;
@@ -1642,22 +1802,28 @@ bool WrappedVulkan::Serialise_vkCmdSetPatchControlPointsEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicControlPointsEXT] = true;
+          renderstate.dynamicStates[VkDynamicControlPointsEXT] = true;
 
-        renderstate.patchControlPoints = patchControlPoints;
+          renderstate.patchControlPoints = patchControlPoints;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetPatchControlPointsEXT(Unwrap(commandBuffer), patchControlPoints);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetPatchControlPointsEXT(Unwrap(commandBuffer), patchControlPoints);
   }
 
   return true;
@@ -1700,22 +1866,28 @@ bool WrappedVulkan::Serialise_vkCmdSetPrimitiveRestartEnable(SerialiserType &ser
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicPrimRestart] = true;
+          renderstate.dynamicStates[VkDynamicPrimRestart] = true;
 
-        renderstate.primRestartEnable = primitiveRestartEnable;
+          renderstate.primRestartEnable = primitiveRestartEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetPrimitiveRestartEnable(Unwrap(commandBuffer), primitiveRestartEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetPrimitiveRestartEnable(Unwrap(commandBuffer), primitiveRestartEnable);
   }
 
   return true;
@@ -1759,23 +1931,29 @@ bool WrappedVulkan::Serialise_vkCmdSetRasterizerDiscardEnable(SerialiserType &se
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicRastDiscard] = true;
+          renderstate.dynamicStates[VkDynamicRastDiscard] = true;
 
-        renderstate.rastDiscardEnable = rasterizerDiscardEnable;
+          renderstate.rastDiscardEnable = rasterizerDiscardEnable;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetRasterizerDiscardEnable(Unwrap(commandBuffer), rasterizerDiscardEnable);
-    }
   }
 
   return true;
@@ -1820,25 +1998,31 @@ bool WrappedVulkan::Serialise_vkCmdSetFragmentShadingRateKHR(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicShadingRateKHR] = true;
+          renderstate.dynamicStates[VkDynamicShadingRateKHR] = true;
 
-        renderstate.pipelineShadingRate = *pFragmentSize;
-        renderstate.shadingRateCombiners[0] = combinerOps[0];
-        renderstate.shadingRateCombiners[1] = combinerOps[1];
+          renderstate.pipelineShadingRate = *pFragmentSize;
+          renderstate.shadingRateCombiners[0] = combinerOps[0];
+          renderstate.shadingRateCombiners[1] = combinerOps[1];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetFragmentShadingRateKHR(Unwrap(commandBuffer), pFragmentSize, combinerOps);
-    }
   }
 
   return true;
@@ -1883,22 +2067,28 @@ bool WrappedVulkan::Serialise_vkCmdSetAttachmentFeedbackLoopEnableEXT(Serialiser
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicAttachmentFeedbackLoopEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicAttachmentFeedbackLoopEnableEXT] = true;
 
-        renderstate.feedbackAspects = aspectMask;
+          renderstate.feedbackAspects = aspectMask;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetAttachmentFeedbackLoopEnableEXT(Unwrap(commandBuffer), aspectMask);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetAttachmentFeedbackLoopEnableEXT(Unwrap(commandBuffer), aspectMask);
   }
 
   return true;
@@ -1941,22 +2131,28 @@ bool WrappedVulkan::Serialise_vkCmdSetAlphaToCoverageEnableEXT(SerialiserType &s
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicAlphaToCoverageEXT] = true;
+          renderstate.dynamicStates[VkDynamicAlphaToCoverageEXT] = true;
 
-        renderstate.alphaToCoverageEnable = alphaToCoverageEnable;
+          renderstate.alphaToCoverageEnable = alphaToCoverageEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetAlphaToCoverageEnableEXT(Unwrap(commandBuffer), alphaToCoverageEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetAlphaToCoverageEnableEXT(Unwrap(commandBuffer), alphaToCoverageEnable);
   }
 
   return true;
@@ -2000,22 +2196,28 @@ bool WrappedVulkan::Serialise_vkCmdSetAlphaToOneEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicAlphaToOneEXT] = true;
+          renderstate.dynamicStates[VkDynamicAlphaToOneEXT] = true;
 
-        renderstate.alphaToOneEnable = alphaToOneEnable;
+          renderstate.alphaToOneEnable = alphaToOneEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetAlphaToOneEnableEXT(Unwrap(commandBuffer), alphaToOneEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetAlphaToOneEnableEXT(Unwrap(commandBuffer), alphaToOneEnable);
   }
 
   return true;
@@ -2069,28 +2271,34 @@ bool WrappedVulkan::Serialise_vkCmdSetColorBlendEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicColorBlendEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicColorBlendEnableEXT] = true;
 
-        if(renderstate.colorBlendEnable.size() < firstAttachment + attachmentCount)
-          renderstate.colorBlendEnable.resize(firstAttachment + attachmentCount);
+          if(renderstate.colorBlendEnable.size() < firstAttachment + attachmentCount)
+            renderstate.colorBlendEnable.resize(firstAttachment + attachmentCount);
 
-        for(uint32_t i = 0; i < attachmentCount; i++)
-          renderstate.colorBlendEnable[firstAttachment + i] = pColorBlendEnables[i];
+          for(uint32_t i = 0; i < attachmentCount; i++)
+            renderstate.colorBlendEnable[firstAttachment + i] = pColorBlendEnables[i];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetColorBlendEnableEXT(Unwrap(commandBuffer), firstAttachment, attachmentCount,
                                       pColorBlendEnables);
-    }
   }
 
   return true;
@@ -2138,28 +2346,34 @@ bool WrappedVulkan::Serialise_vkCmdSetColorBlendEquationEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicColorBlendEquationEXT] = true;
+          renderstate.dynamicStates[VkDynamicColorBlendEquationEXT] = true;
 
-        if(renderstate.colorBlendEquation.size() < firstAttachment + attachmentCount)
-          renderstate.colorBlendEquation.resize(firstAttachment + attachmentCount);
+          if(renderstate.colorBlendEquation.size() < firstAttachment + attachmentCount)
+            renderstate.colorBlendEquation.resize(firstAttachment + attachmentCount);
 
-        for(uint32_t i = 0; i < attachmentCount; i++)
-          renderstate.colorBlendEquation[firstAttachment + i] = pColorBlendEquations[i];
+          for(uint32_t i = 0; i < attachmentCount; i++)
+            renderstate.colorBlendEquation[firstAttachment + i] = pColorBlendEquations[i];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetColorBlendEquationEXT(Unwrap(commandBuffer), firstAttachment, attachmentCount,
                                         pColorBlendEquations);
-    }
   }
 
   return true;
@@ -2209,28 +2423,34 @@ bool WrappedVulkan::Serialise_vkCmdSetColorWriteMaskEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicColorWriteMaskEXT] = true;
+          renderstate.dynamicStates[VkDynamicColorWriteMaskEXT] = true;
 
-        if(renderstate.colorWriteMask.size() < firstAttachment + attachmentCount)
-          renderstate.colorWriteMask.resize(firstAttachment + attachmentCount);
+          if(renderstate.colorWriteMask.size() < firstAttachment + attachmentCount)
+            renderstate.colorWriteMask.resize(firstAttachment + attachmentCount);
 
-        for(uint32_t i = 0; i < attachmentCount; i++)
-          renderstate.colorWriteMask[firstAttachment + i] = pColorWriteMasks[i];
+          for(uint32_t i = 0; i < attachmentCount; i++)
+            renderstate.colorWriteMask[firstAttachment + i] = pColorWriteMasks[i];
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetColorWriteMaskEXT(Unwrap(commandBuffer), firstAttachment, attachmentCount,
                                     pColorWriteMasks);
-    }
   }
 
   return true;
@@ -2276,24 +2496,30 @@ bool WrappedVulkan::Serialise_vkCmdSetConservativeRasterizationModeEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicConservativeRastModeEXT] = true;
+          renderstate.dynamicStates[VkDynamicConservativeRastModeEXT] = true;
 
-        renderstate.conservativeRastMode = conservativeRasterizationMode;
+          renderstate.conservativeRastMode = conservativeRasterizationMode;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetConservativeRasterizationModeEXT(Unwrap(commandBuffer),
                                                    conservativeRasterizationMode);
-    }
   }
 
   return true;
@@ -2375,22 +2601,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthClampEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthClampEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicDepthClampEnableEXT] = true;
 
-        renderstate.depthClampEnable = depthClampEnable;
+          renderstate.depthClampEnable = depthClampEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthClampEnableEXT(Unwrap(commandBuffer), depthClampEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthClampEnableEXT(Unwrap(commandBuffer), depthClampEnable);
   }
 
   return true;
@@ -2433,22 +2665,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthClipEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthClipEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicDepthClipEnableEXT] = true;
 
-        renderstate.depthClipEnable = depthClipEnable;
+          renderstate.depthClipEnable = depthClipEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthClipEnableEXT(Unwrap(commandBuffer), depthClipEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthClipEnableEXT(Unwrap(commandBuffer), depthClipEnable);
   }
 
   return true;
@@ -2490,22 +2728,28 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthClipNegativeOneToOneEXT(SerialiserTyp
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicDepthClipNegativeOneEXT] = true;
+          renderstate.dynamicStates[VkDynamicDepthClipNegativeOneEXT] = true;
 
-        renderstate.negativeOneToOne = negativeOneToOne;
+          renderstate.negativeOneToOne = negativeOneToOne;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthClipNegativeOneToOneEXT(Unwrap(commandBuffer), negativeOneToOne);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthClipNegativeOneToOneEXT(Unwrap(commandBuffer), negativeOneToOne);
   }
 
   return true;
@@ -2548,24 +2792,30 @@ bool WrappedVulkan::Serialise_vkCmdSetExtraPrimitiveOverestimationSizeEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicOverstimationSizeEXT] = true;
+          renderstate.dynamicStates[VkDynamicOverstimationSizeEXT] = true;
 
-        renderstate.primOverestimationSize = extraPrimitiveOverestimationSize;
+          renderstate.primOverestimationSize = extraPrimitiveOverestimationSize;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetExtraPrimitiveOverestimationSizeEXT(Unwrap(commandBuffer),
                                                       extraPrimitiveOverestimationSize);
-    }
   }
 
   return true;
@@ -2609,22 +2859,28 @@ bool WrappedVulkan::Serialise_vkCmdSetLineRasterizationModeEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLineRastModeEXT] = true;
+          renderstate.dynamicStates[VkDynamicLineRastModeEXT] = true;
 
-        renderstate.lineRasterMode = lineRasterizationMode;
+          renderstate.lineRasterMode = lineRasterizationMode;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetLineRasterizationModeEXT(Unwrap(commandBuffer), lineRasterizationMode);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetLineRasterizationModeEXT(Unwrap(commandBuffer), lineRasterizationMode);
   }
 
   return true;
@@ -2668,22 +2924,28 @@ bool WrappedVulkan::Serialise_vkCmdSetLineStippleEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLineStippleEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicLineStippleEnableEXT] = true;
 
-        renderstate.stippledLineEnable = stippledLineEnable;
+          renderstate.stippledLineEnable = stippledLineEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetLineStippleEnableEXT(Unwrap(commandBuffer), stippledLineEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetLineStippleEnableEXT(Unwrap(commandBuffer), stippledLineEnable);
   }
 
   return true;
@@ -2726,22 +2988,28 @@ bool WrappedVulkan::Serialise_vkCmdSetLogicOpEnableEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicLogicOpEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicLogicOpEnableEXT] = true;
 
-        renderstate.logicOpEnable = logicOpEnable;
+          renderstate.logicOpEnable = logicOpEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetLogicOpEnableEXT(Unwrap(commandBuffer), logicOpEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetLogicOpEnableEXT(Unwrap(commandBuffer), logicOpEnable);
   }
 
   return true;
@@ -2783,22 +3051,28 @@ bool WrappedVulkan::Serialise_vkCmdSetPolygonModeEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicPolygonModeEXT] = true;
+          renderstate.dynamicStates[VkDynamicPolygonModeEXT] = true;
 
-        renderstate.polygonMode = polygonMode;
+          renderstate.polygonMode = polygonMode;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetPolygonModeEXT(Unwrap(commandBuffer), polygonMode);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetPolygonModeEXT(Unwrap(commandBuffer), polygonMode);
   }
 
   return true;
@@ -2839,22 +3113,28 @@ bool WrappedVulkan::Serialise_vkCmdSetProvokingVertexModeEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicProvokingVertexModeEXT] = true;
+          renderstate.dynamicStates[VkDynamicProvokingVertexModeEXT] = true;
 
-        renderstate.provokingVertexMode = provokingVertexMode;
+          renderstate.provokingVertexMode = provokingVertexMode;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetProvokingVertexModeEXT(Unwrap(commandBuffer), provokingVertexMode);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetProvokingVertexModeEXT(Unwrap(commandBuffer), provokingVertexMode);
   }
 
   return true;
@@ -2896,22 +3176,28 @@ bool WrappedVulkan::Serialise_vkCmdSetRasterizationSamplesEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicRasterizationSamplesEXT] = true;
+          renderstate.dynamicStates[VkDynamicRasterizationSamplesEXT] = true;
 
-        renderstate.rastSamples = rasterizationSamples;
+          renderstate.rastSamples = rasterizationSamples;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetRasterizationSamplesEXT(Unwrap(commandBuffer), rasterizationSamples);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetRasterizationSamplesEXT(Unwrap(commandBuffer), rasterizationSamples);
   }
 
   return true;
@@ -2954,22 +3240,28 @@ bool WrappedVulkan::Serialise_vkCmdSetRasterizationStreamEXT(SerialiserType &ser
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicRasterizationStreamEXT] = true;
+          renderstate.dynamicStates[VkDynamicRasterizationStreamEXT] = true;
 
-        renderstate.rasterStream = rasterizationStream;
+          renderstate.rasterStream = rasterizationStream;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetRasterizationStreamEXT(Unwrap(commandBuffer), rasterizationStream);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetRasterizationStreamEXT(Unwrap(commandBuffer), rasterizationStream);
   }
 
   return true;
@@ -3018,22 +3310,28 @@ bool WrappedVulkan::Serialise_vkCmdSetSampleLocationsEnableEXT(SerialiserType &s
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicSampleLocationsEnableEXT] = true;
+          renderstate.dynamicStates[VkDynamicSampleLocationsEnableEXT] = true;
 
-        renderstate.sampleLocEnable = sampleLocationsEnable;
+          renderstate.sampleLocEnable = sampleLocationsEnable;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetSampleLocationsEnableEXT(Unwrap(commandBuffer), sampleLocationsEnable);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetSampleLocationsEnableEXT(Unwrap(commandBuffer), sampleLocationsEnable);
   }
 
   return true;
@@ -3079,22 +3377,28 @@ bool WrappedVulkan::Serialise_vkCmdSetSampleMaskEXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicSampleMaskEXT] = true;
+          renderstate.dynamicStates[VkDynamicSampleMaskEXT] = true;
 
-        renderstate.sampleMask.assign(pSampleMask, ((samples - 1) / 32) + 1);
+          renderstate.sampleMask.assign(pSampleMask, ((samples - 1) / 32) + 1);
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetSampleMaskEXT(Unwrap(commandBuffer), samples, pSampleMask);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetSampleMaskEXT(Unwrap(commandBuffer), samples, pSampleMask);
   }
 
   return true;
@@ -3143,22 +3447,28 @@ bool WrappedVulkan::Serialise_vkCmdSetTessellationDomainOriginEXT(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicTessDomainOriginEXT] = true;
+          renderstate.dynamicStates[VkDynamicTessDomainOriginEXT] = true;
 
-        renderstate.domainOrigin = domainOrigin;
+          renderstate.domainOrigin = domainOrigin;
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetTessellationDomainOriginEXT(Unwrap(commandBuffer), domainOrigin);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetTessellationDomainOriginEXT(Unwrap(commandBuffer), domainOrigin);
   }
 
   return true;
@@ -3214,23 +3524,29 @@ bool WrappedVulkan::Serialise_vkCmdSetRayTracingPipelineStackSizeKHR(SerialiserT
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicStates[VkDynamicRayTracingStackSizeKHR] = true;
+          renderstate.dynamicStates[VkDynamicRayTracingStackSizeKHR] = true;
 
-        renderstate.rtStackSize = pipelineStackSize;
+          renderstate.rtStackSize = pipelineStackSize;
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetRayTracingPipelineStackSizeKHR(Unwrap(commandBuffer), pipelineStackSize);
-    }
   }
 
   return true;
@@ -3274,20 +3590,26 @@ bool WrappedVulkan::Serialise_vkCmdSetRenderingAttachmentLocations(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicRendering.localRead.UpdateLocations(locationInfo);
+          renderstate.dynamicRendering.localRead.UpdateLocations(locationInfo);
+        }
       }
-
-      ObjDisp(commandBuffer)->CmdSetRenderingAttachmentLocations(Unwrap(commandBuffer), &locationInfo);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetRenderingAttachmentLocations(Unwrap(commandBuffer), &locationInfo);
   }
 
   return true;
@@ -3332,21 +3654,27 @@ bool WrappedVulkan::Serialise_vkCmdSetRenderingInputAttachmentIndices(
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
+        {
+          VulkanRenderState &renderstate = GetCmdRenderState();
 
-        renderstate.dynamicRendering.localRead.UpdateInputIndices(inputAttachmentIndexInfo);
+          renderstate.dynamicRendering.localRead.UpdateInputIndices(inputAttachmentIndexInfo);
+        }
       }
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
+    }
 
+    if(commandBuffer != VK_NULL_HANDLE)
       ObjDisp(commandBuffer)
           ->CmdSetRenderingInputAttachmentIndices(Unwrap(commandBuffer), &inputAttachmentIndexInfo);
-    }
   }
 
   return true;
@@ -3391,38 +3719,44 @@ bool WrappedVulkan::Serialise_vkCmdSetDepthBias2EXT(SerialiserType &ser,
   {
     m_LastCmdBufferID = GetResID(commandBuffer);
 
-    if(InRerecordRange(m_LastCmdBufferID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
+      if(InRerecordRange(m_LastCmdBufferID))
+      {
         commandBuffer = RerecordCmdBuf(m_LastCmdBufferID);
 
-      {
-        VulkanRenderState &renderstate = GetCmdRenderState();
-
-        renderstate.dynamicStates[VkDynamicDepthBias] = true;
-
-        renderstate.bias.depth = DepthBiasInfo.depthBiasConstantFactor;
-        renderstate.bias.biasclamp = DepthBiasInfo.depthBiasClamp;
-        renderstate.bias.slope = DepthBiasInfo.depthBiasSlopeFactor;
-
-        const VkDepthBiasRepresentationInfoEXT *depthBiasRepr =
-            (const VkDepthBiasRepresentationInfoEXT *)FindNextStruct(
-                &DepthBiasInfo, VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT);
-        if(depthBiasRepr)
         {
-          renderstate.bias.repr = depthBiasRepr->depthBiasRepresentation;
-          renderstate.bias.exact = depthBiasRepr->depthBiasExact != VK_FALSE;
-        }
-        else
-        {
-          renderstate.bias.repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
-          renderstate.bias.exact = false;
+          VulkanRenderState &renderstate = GetCmdRenderState();
+
+          renderstate.dynamicStates[VkDynamicDepthBias] = true;
+
+          renderstate.bias.depth = DepthBiasInfo.depthBiasConstantFactor;
+          renderstate.bias.biasclamp = DepthBiasInfo.depthBiasClamp;
+          renderstate.bias.slope = DepthBiasInfo.depthBiasSlopeFactor;
+
+          const VkDepthBiasRepresentationInfoEXT *depthBiasRepr =
+              (const VkDepthBiasRepresentationInfoEXT *)FindNextStruct(
+                  &DepthBiasInfo, VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT);
+          if(depthBiasRepr)
+          {
+            renderstate.bias.repr = depthBiasRepr->depthBiasRepresentation;
+            renderstate.bias.exact = depthBiasRepr->depthBiasExact != VK_FALSE;
+          }
+          else
+          {
+            renderstate.bias.repr = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+            renderstate.bias.exact = false;
+          }
         }
       }
-
-      ObjDisp(commandBuffer)->CmdSetDepthBias2EXT(Unwrap(commandBuffer), &DepthBiasInfo);
+      else
+      {
+        commandBuffer = VK_NULL_HANDLE;
+      }
     }
+
+    if(commandBuffer != VK_NULL_HANDLE)
+      ObjDisp(commandBuffer)->CmdSetDepthBias2EXT(Unwrap(commandBuffer), &DepthBiasInfo);
   }
 
   return true;

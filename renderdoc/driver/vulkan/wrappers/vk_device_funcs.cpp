@@ -31,6 +31,7 @@
 #include "api/replay/version.h"
 #include "core/settings.h"
 #include "driver/ihv/nv/nv_aftermath.h"
+#include "replay/replay_timing.h"
 #include "strings/string_utils.h"
 
 RDOC_CONFIG(
@@ -46,7 +47,7 @@ RDOC_CONFIG(bool, Vulkan_Debug_EnableGPUVA, false,
 // capture and replay, and the safer default is not to replay as if we were the original app but
 // with a slightly different workload. So instead we trample what the app reported and put in our
 // own info.
-const static VkApplicationInfo renderdocAppInfo = {
+static VkApplicationInfo renderdocAppInfo = {
     VK_STRUCTURE_TYPE_APPLICATION_INFO,
     NULL,
     "RenderDoc Capturing App",
@@ -439,33 +440,30 @@ RDResult WrappedVulkan::Initialise(VkInitParams &params, uint64_t sectionVersion
   for(size_t i = 0; i < params.Extensions.size(); i++)
     extscstr[i] = params.Extensions[i].c_str();
 
-  VkApplicationInfo appinfo = renderdocAppInfo;
-
   VkInstanceCreateInfo instinfo = {
       VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       instNext,
       0,
-      &appinfo,
+      &renderdocAppInfo,
       (uint32_t)params.Layers.size(),
       layerscstr,
       (uint32_t)params.Extensions.size(),
       extscstr,
   };
 
-  // Always overwrite the apiVersion with the one from the capture
-  if(params.APIVersion > VK_API_VERSION_1_0)
-    appinfo.apiVersion = params.APIVersion;
+  if(params.APIVersion >= VK_API_VERSION_1_0)
+    renderdocAppInfo.apiVersion = params.APIVersion;
 
-  m_EnabledExtensions.vulkanVersion = appinfo.apiVersion;
+  m_EnabledExtensions.vulkanVersion = renderdocAppInfo.apiVersion;
 
   if(!Vulkan_Debug_ReplaceAppInfo())
   {
-    // if we're not replacing the app info, set the parameters to the ones from
-    // the capture
-    appinfo.pEngineName = params.EngineName.c_str();
-    appinfo.engineVersion = params.EngineVersion;
-    appinfo.pApplicationName = params.AppName.c_str();
-    appinfo.applicationVersion = params.AppVersion;
+    // if we're not replacing the app info, set renderdocAppInfo's parameters to the ones from the
+    // capture
+    renderdocAppInfo.pEngineName = params.EngineName.c_str();
+    renderdocAppInfo.engineVersion = params.EngineVersion;
+    renderdocAppInfo.pApplicationName = params.AppName.c_str();
+    renderdocAppInfo.applicationVersion = params.AppVersion;
   }
 
   m_Instance = VK_NULL_HANDLE;
@@ -473,11 +471,10 @@ RDResult WrappedVulkan::Initialise(VkInitParams &params, uint64_t sectionVersion
   VkResult ret = GetInstanceDispatchTable(NULL)->CreateInstance(&instinfo, NULL, &m_Instance);
 
 #undef CheckExt
-#define CheckExt(name, ver)                                       \
-  if(!strcmp(instinfo.ppEnabledExtensionNames[i], "VK_" #name) || \
-     m_EnabledExtensions.vulkanVersion >= ver)                    \
-  {                                                               \
-    m_EnabledExtensions.ext_##name = true;                        \
+#define CheckExt(name, ver)                                                                           \
+  if(!strcmp(instinfo.ppEnabledExtensionNames[i], "VK_" #name) || renderdocAppInfo.apiVersion >= ver) \
+  {                                                                                                   \
+    m_EnabledExtensions.ext_##name = true;                                                            \
   }
 
   for(uint32_t i = 0; i < instinfo.enabledExtensionCount; i++)
@@ -587,6 +584,8 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
   const bool internalInstance =
       (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pApplicationName &&
        rdcstr(pCreateInfo->pApplicationInfo->pApplicationName) == "RenderDoc forced instance");
+
+  m_VulkanBridgeEligible = !internalInstance;
 
   VkLayerInstanceCreateInfo *layerCreateInfo = (VkLayerInstanceCreateInfo *)pCreateInfo->pNext;
 
@@ -804,19 +803,19 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
   bool brokenGetDeviceProcAddr = false;
 
   // override applicationInfo with RenderDoc's, but preserve apiVersion
-  VkApplicationInfo modifiedAppInfo = renderdocAppInfo;
-
   if(modifiedCreateInfo.pApplicationInfo)
   {
     if(modifiedCreateInfo.pApplicationInfo->pEngineName &&
        strlower(modifiedCreateInfo.pApplicationInfo->pEngineName) == "idtech")
       brokenGetDeviceProcAddr = true;
 
-    if(modifiedCreateInfo.pApplicationInfo->apiVersion > VK_API_VERSION_1_0)
-      modifiedAppInfo.apiVersion = modifiedCreateInfo.pApplicationInfo->apiVersion;
+    if(modifiedCreateInfo.pApplicationInfo->apiVersion >= VK_API_VERSION_1_0)
+      renderdocAppInfo.apiVersion = modifiedCreateInfo.pApplicationInfo->apiVersion;
 
     if(Vulkan_Debug_ReplaceAppInfo())
-      modifiedCreateInfo.pApplicationInfo = &modifiedAppInfo;
+    {
+      modifiedCreateInfo.pApplicationInfo = &renderdocAppInfo;
+    }
   }
 
   for(uint32_t i = 0; i < modifiedCreateInfo.enabledLayerCount; i++)
@@ -852,9 +851,11 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
 
   record->instDevInfo->brokenGetDeviceProcAddr = brokenGetDeviceProcAddr;
 
-  // whether or not we're using it, we updated the apiVersion in modifiedAppInfo
-  if(modifiedAppInfo.apiVersion > VK_API_VERSION_1_0)
-    record->instDevInfo->vulkanVersion = modifiedAppInfo.apiVersion;
+  record->instDevInfo->vulkanVersion = VK_API_VERSION_1_0;
+
+  // whether or not we're using it, we updated the apiVersion in renderdocAppInfo
+  if(renderdocAppInfo.apiVersion > VK_API_VERSION_1_0)
+    record->instDevInfo->vulkanVersion = renderdocAppInfo.apiVersion;
 
   std::set<rdcstr> availablePhysDeviceFunctions;
 
@@ -1049,6 +1050,7 @@ void WrappedVulkan::Shutdown()
     }
   }
 
+  ReleaseInitialUploadCache();
   FreeAllMemory(MemoryScope::InitialContents);
   FreeAllMemory(MemoryScope::InitialContentsFirstApplyOnly);
 
@@ -1128,6 +1130,12 @@ void WrappedVulkan::vkDestroyInstance(VkInstance instance, const VkAllocationCal
     return;
 
   RDCASSERT(m_Instance == instance);
+
+  if(m_VulkanBridgeRegistered)
+  {
+    RenderDoc::Inst().RemoveVulkanBridgeCapturer(this);
+    m_VulkanBridgeRegistered = false;
+  }
 
   if(ObjDisp(m_Instance)->DestroyDebugReportCallbackEXT && m_DbgReportCallback != VK_NULL_HANDLE)
     ObjDisp(m_Instance)->DestroyDebugReportCallbackEXT(Unwrap(m_Instance), m_DbgReportCallback, NULL);
@@ -3812,13 +3820,6 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
         CHECK_PHYS_EXT_FEATURE(extendedFlags);
       }
       END_PHYS_EXT_CHECK();
-
-      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR,
-                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR);
-      {
-        CHECK_PHYS_EXT_FEATURE(deviceAddressCommands);
-      }
-      END_PHYS_EXT_CHECK();
     }
 
     if(availFeatures.depthClamp)
@@ -5446,6 +5447,12 @@ VkResult WrappedVulkan::vkCreateDevice(VkPhysicalDevice physicalDevice,
     m_DebugManager = new VulkanDebugManager(this);
   }
 
+  if(m_VulkanBridgeEligible && !m_VulkanBridgeRegistered)
+  {
+    RenderDoc::Inst().AddVulkanBridgeCapturer(this);
+    m_VulkanBridgeRegistered = true;
+  }
+
   FirstFrame();
 
   return ret;
@@ -5455,6 +5462,12 @@ void WrappedVulkan::vkDestroyDevice(VkDevice device, const VkAllocationCallbacks
 {
   if(device == VK_NULL_HANDLE)
     return;
+
+  if(m_VulkanBridgeRegistered)
+  {
+    RenderDoc::Inst().RemoveVulkanBridgeCapturer(this);
+    m_VulkanBridgeRegistered = false;
+  }
 
   if(m_MemoryFreeThread)
   {
@@ -5578,6 +5591,7 @@ bool WrappedVulkan::Serialise_vkDeviceWaitIdle(SerialiserType &ser, VkDevice dev
 
   if(IsReplayingAndReading())
   {
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
     ObjDisp(device)->DeviceWaitIdle(Unwrap(device));
   }
 

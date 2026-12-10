@@ -14,7 +14,7 @@ Connecting to a remote server is done with :func:`~renderdoc.CreateRemoteServerC
 
 To launch a program for capture you can use :meth:`~renderdoc.RemoteServer.ExecuteAndInject`. This function is analogous to :func:`~renderdoc.ExecuteAndInject` detailed in :doc:`launching_programs` except it happens on the remote host.
 
-Limited remote browsing is possible using :meth:`~renderdoc.RemoteServer.GetHomeFolder` and :meth:`~renderdoc.RemoteServer.ListFolder` to allow users to browse for remote executables for launch. Note that on some platforms this may not list a literal filesystem but a virtualised list of available applications. It is expected that the results will be compatible with the executable needed in :meth:`~renderdoc.RemoteServer.ExecuteAndInject`. 
+Limited remote browsing is possible using :meth:`~renderdoc.RemoteServer.GetHomeFolder` and :meth:`~renderdoc.RemoteServer.ListFolder` to allow users to browse for remote executables for launch. Note that on some platforms this may not list a literal filesystem but a virtualised list of available applications. It is expected that the results will be compatible with the executable needed in :meth:`~renderdoc.RemoteServer.ExecuteAndInject`.
 
 When disconnecting from a remote server there are two options - :meth:`~renderdoc.RemoteServer.ShutdownConnection` and :meth:`~renderdoc.RemoteServer.ShutdownServerAndConnection`. The former only closes the connection and leaves the remote server running. The latter asks the remote server to shut its process down and then closes the connection. When a remote server closes a connection it will delete any temporary captures that it owns which can be specified using :meth:`~renderdoc.RemoteServer.TakeOwnershipCapture`.
 
