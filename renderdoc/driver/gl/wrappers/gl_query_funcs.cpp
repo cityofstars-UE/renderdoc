@@ -25,6 +25,7 @@
 
 #include "../gl_driver.h"
 #include "common/common.h"
+#include "replay/replay_timing.h"
 #include "strings/string_utils.h"
 
 enum GLsyncbitfield
@@ -124,6 +125,7 @@ bool WrappedOpenGL::Serialise_glClientWaitSync(SerialiserType &ser, GLsync sync_
   if(IsReplayingAndReading() && GetResourceManager()->HasResource(sync))
   {
     GLResource res = GetResourceManager()->GetResource(sync);
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
     GL.glClientWaitSync(GetResourceManager()->GetSync(res.name), flags, timeout);
   }
 
@@ -160,6 +162,7 @@ bool WrappedOpenGL::Serialise_glWaitSync(SerialiserType &ser, GLsync sync_, GLbi
   if(IsReplayingAndReading() && GetResourceManager()->HasResource(sync))
   {
     GLResource res = GetResourceManager()->GetResource(sync);
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
     GL.glWaitSync(GetResourceManager()->GetSync(res.name), flags, timeout);
   }
 
@@ -570,7 +573,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectui64v(SerialiserType &ser, G
   {
     GL.glGetQueryBufferObjectui64v(readQuery.name, writeBuffer.name, pname, (GLintptr)offset);
 
-    if(IsAddingEvents())
+    if(IsLoading(m_State) && m_CurEventID > 0)
     {
       AddEvent();
 
@@ -583,7 +586,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectui64v(SerialiserType &ser, G
 
       AddAction(action);
 
-      AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+      m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
     }
   }
 
@@ -653,7 +656,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectuiv(SerialiserType &ser, GLu
   {
     GL.glGetQueryBufferObjectuiv(readQuery.name, writeBuffer.name, pname, (GLintptr)offset);
 
-    if(IsAddingEvents())
+    if(IsLoading(m_State) && m_CurEventID > 0)
     {
       AddEvent();
 
@@ -666,7 +669,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectuiv(SerialiserType &ser, GLu
 
       AddAction(action);
 
-      AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+      m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
     }
   }
 
@@ -736,7 +739,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjecti64v(SerialiserType &ser, GL
   {
     GL.glGetQueryBufferObjecti64v(readQuery.name, writeBuffer.name, pname, (GLintptr)offset);
 
-    if(IsAddingEvents())
+    if(IsLoading(m_State) && m_CurEventID > 0)
     {
       AddEvent();
 
@@ -749,7 +752,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjecti64v(SerialiserType &ser, GL
 
       AddAction(action);
 
-      AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+      m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
     }
   }
 
@@ -818,7 +821,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectiv(SerialiserType &ser, GLui
   {
     GL.glGetQueryBufferObjectiv(readQuery.name, writeBuffer.name, pname, (GLintptr)offset);
 
-    if(IsAddingEvents())
+    if(IsLoading(m_State) && m_CurEventID > 0)
     {
       AddEvent();
 
@@ -831,7 +834,7 @@ bool WrappedOpenGL::Serialise_glGetQueryBufferObjectiv(SerialiserType &ser, GLui
 
       AddAction(action);
 
-      AddEventResourceUsage(dstid, ResourceUsage::CopyDst);
+      m_ResourceUses[dstid].push_back(EventUsage(m_CurEventID, ResourceUsage::CopyDst));
     }
   }
 

@@ -35,9 +35,6 @@ RDOC_CONFIG(bool, D3D12_Debug_EnableGPUVA, false,
 
 RDOC_CONFIG(bool, D3D12_Debug_EnableDRED, false, "Enable DRED when enabling D3D12 validation.");
 
-RDOC_CONFIG(bool, D3D12_Debug_ForcePIXMarkers, true,
-            "Use new over-engineered pix markers internally.");
-
 D3D12MarkerRegion::D3D12MarkerRegion(ID3D12GraphicsCommandList *l, const rdcstr &marker)
 {
   list = l;
@@ -65,7 +62,7 @@ D3D12MarkerRegion::~D3D12MarkerRegion()
 UINT MakeMarkerText(bool begin, const rdcstr &marker, bytebuf &storage)
 {
   // DRED needs encoded PIX markers, blerch
-  if(D3D12_Debug_EnableDRED() || D3D12_Debug_ForcePIXMarkers())
+  if(D3D12_Debug_EnableDRED())
   {
     uint64_t header[3] = {
         begin ? (2ULL << 10) : (8ULL << 10),    // begin or set event
@@ -1959,7 +1956,8 @@ ID3D12RootSignature *D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC::GetOrCreateRootS
 
 void D3D12_PACKED_PIPELINE_STATE_STREAM_DESC::Unwrap()
 {
-  *m_RootSigToUnwrap = ::Unwrap(*m_RootSigToUnwrap);
+  if(m_RootSigToUnwrap)
+    *m_RootSigToUnwrap = ::Unwrap(*m_RootSigToUnwrap);
 }
 
 D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC::operator=(
@@ -1996,9 +1994,18 @@ D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC
     else
     {
       ID3D12RootSignature *sig = expanded.GetRootSigIfPresent();
-      WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
-
-      m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      if(sig)
+      {
+        WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
+        m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      }
+      else
+      {
+        // No explicit root signature and no blob - the original PSO relied on an embedded
+        // root signature in the shader bytecode. Don't emit a ROOT_SIGNATURE subobject so
+        // D3D12 can auto-extract it from the shader, matching the original behavior.
+        m_RootSigToUnwrap = NULL;
+      }
     }
 
     m_VariableVersionedDataLength = ptr - start;
@@ -2041,9 +2048,18 @@ D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC
     else
     {
       ID3D12RootSignature *sig = expanded.GetRootSigIfPresent();
-      WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
-
-      m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      if(sig)
+      {
+        WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
+        m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      }
+      else
+      {
+        // No explicit root signature and no blob - the original PSO relied on an embedded
+        // root signature in the shader bytecode. Don't emit a ROOT_SIGNATURE subobject so
+        // D3D12 can auto-extract it from the shader, matching the original behavior.
+        m_RootSigToUnwrap = NULL;
+      }
     }
 
     // is the line rasterization mode narrow quadrilateral? if so we need version 2.

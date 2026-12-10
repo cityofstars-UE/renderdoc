@@ -319,22 +319,9 @@ void MakeShaderReflection(DXBC::DXBCContainer *dxbc, const ShaderEntryPoint &ent
       break;
   }
 
-  refl->debugInfo.entrySourceName = refl->entryPoint = "main";
-
-  if(!dxbc->HasDebugInfo())
-  {
-    refl->debugInfo.debugInfoLoadingLog = "Did not find debug data.\n\n";
-  }
-  else if(!dxbc->LoadedDebugBlob())
-  {
-    refl->debugInfo.debugInfoLoadingLog = "Shader contained debug data.\n\n";
-  }
-  else
-  {
-    refl->debugInfo.debugInfoLoadingLog = "Found separate debug data.\n\n";
-  }
-
-  refl->debugInfo.debugInfoLoadingLog += dxbc->GetDebugInfoLoadingLog();
+  const rdcstr reflectedEntry = entry.name.empty() ? "main" : entry.name;
+  refl->debugInfo.entrySourceName = refl->entryPoint = reflectedEntry;
+  refl->debugInfo.debugInfoLoadingLog = dxbc->GetDebugInfoLoadingLog();
 
   if(dxbc->GetDebugInfo())
   {

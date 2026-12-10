@@ -90,6 +90,26 @@ typedef rdcarray<rdcstrpair> rdcstrpairs;
 
 struct ICaptureContext;
 
+DOCUMENT(R"(A capture-local, display-only source for constant-buffer names. An empty
+:data:`sourceRawSha256` means that no exact temporary binding matched. This does not change reflection,
+buffer values, replay resources, or persistent alias files.)");
+struct CBufferDebugDisplaySource
+{
+  DOCUMENT(R"(The exact bytecode identity whose names may be read.
+
+:type: str
+)");
+  rdcstr sourceRawSha256;
+  DOCUMENT(R"(The source block layout used to locate its alias file. Displayed values still use the
+active Shader's own reflection.
+
+:type: renderdoc.ConstantBlock
+)");
+  ConstantBlock sourceBlock;
+};
+
+DECLARE_REFLECTION_STRUCT(CBufferDebugDisplaySource);
+
 #include "Analytics.h"
 #include "Extensions.h"
 #include "Helpers.h"
@@ -156,6 +176,11 @@ struct CaptureSettings
 :type: int
 )");
   uint32_t queuedFrameCap;
+  DOCUMENT(R"(The path to a Python monitor script to auto-load on launch. Empty for none.
+
+:type: str
+)");
+  rdcstr monitorScriptPath;
 };
 
 DECLARE_REFLECTION_STRUCT(CaptureSettings);
@@ -405,7 +430,7 @@ If no capture is loaded or the EID doesn't correspond to a known event, ``None``
 
 :param int eventId: The EID to look up.
 :return: The action containing the EID, or ``None`` if no such EID exists.
-:rtype: Optional[renderdoc.ActionDescription]
+:rtype: renderdoc.ActionDescription
 )");
   virtual const ActionDescription *GetActionForEID(uint32_t eventId) = 0;
 
@@ -416,7 +441,7 @@ If no capture is loaded or the EID doesn't correspond to a known event, an empty
 returned.
 
 :param int eventId: The EID to look up.
-:return: The formatted name of the specified event, or an empty string if no such EID exists.
+:return: The formatted name of the specified event, or ``None`` if no such EID exists.
 :rtype: str
 )");
   virtual rdcstr GetEventName(uint32_t eventId) = 0;
@@ -450,21 +475,18 @@ expression.
 :param Callable[[CaptureContext,str,str,int,renderdoc.SDChunk,renderdoc.ActionDescription,str], bool] filter: The
   callback to call for each candidate event to perform filtering.
   Callback function signature must match :func:`EventFilterCallback`.
-:param Optional[Callable[[CaptureContext,str,str], str]] parser=None: **Optional parameter**. The callback to
-  call when the parsing the parameters and checking for any errors. This can be ``None`` if no
-  pre-parsing is required.
+:param Callable[[CaptureContext,str,str], str] parser: The callback to call when the parsing the
+  parameters and checking for any errors. This can be ``None`` if no pre-parsing is required.
   Callback function signature must match :func:`FilterParseCallback`.
-:param Optional[Callable[[CaptureContext,str,str], List[str]]] completer=None: **Optional parameter**. The
-  callback to call when trying to provide autocomplete suggestions. This can be ``None`` if no
-  completion is desired/applicable.
+:param Callable[[CaptureContext,str,str], List[str]] completer: The callback to call when trying
+  to provide autocomplete suggestions. This can be ``None`` if no completion is desired/applicable.
   Callback function signature must match :func:`AutoCompleteCallback`.
 :return: Whether or not the registration was successful.
 :rtype: bool
 )");
   virtual bool RegisterEventFilterFunction(const rdcstr &name, const rdcstr &description,
-                                           EventFilterCallback filter,
-                                           FilterParseCallback parser = NULL,
-                                           AutoCompleteCallback completer = NULL) = 0;
+                                           EventFilterCallback filter, FilterParseCallback parser,
+                                           AutoCompleteCallback completer) = 0;
 
   DOCUMENT(R"(Unregisters an event browser filter function that was previously registered.
 
@@ -821,6 +843,48 @@ QWidget.
   virtual void ViewFollowedResource(FollowType followType, ShaderStage stage, int32_t index,
                                     int32_t arrayElement) = 0;
 
+  DOCUMENT(R"(Temporarily show a color output for Shader visual debugging. The returned token owns
+the previous following selection, tab, interpretation and subresource until the user selects another
+resource or tab. Call on the UI thread.
+
+:param int index: Color output slot to show.
+:return: A nonzero ownership token, or zero if no matching output is available.
+:rtype: int
+)");
+  virtual uint64_t BeginTemporaryOutputFollow(uint32_t index) = 0;
+
+  DOCUMENT(R"(Change the output slot of an owned temporary view without taking back a view that the
+user has navigated elsewhere. Call on the UI thread.
+
+:param int token: Token returned by :meth:`BeginTemporaryOutputFollow`.
+:param int index: Color output slot to show.
+:return: Whether the temporary view is still owned and the requested slot is displayed.
+:rtype: bool
+)");
+  virtual bool UpdateTemporaryOutputFollow(uint64_t token, uint32_t index) = 0;
+
+  DOCUMENT(R"(Display a replay-owned temporary texture under an existing output-follow token.
+
+The descriptor is copied for this view only. It is not added to the capture's resource list.
+Updating the followed output or ending the token clears this temporary descriptor. Manual
+navigation expires ownership, so a delayed preview cannot take the view back.
+
+:param int token: Token returned by :meth:`BeginTemporaryOutputFollow`.
+:param TextureDescription texture: Replay-owned preview texture, with mip and slice zero displayed.
+:return: Whether the token still owns the view and the texture was accepted.
+:rtype: bool
+)");
+  virtual bool ShowTemporaryTexturePreview(uint64_t token, const TextureDescription &texture) = 0;
+
+  DOCUMENT(R"(Restore the view saved by :meth:`BeginTemporaryOutputFollow`, only if it is still owned.
+Manual user navigation is preserved. Call on the UI thread.
+
+:param int token: Token returned by :meth:`BeginTemporaryOutputFollow`.
+:return: Whether the saved view was restored.
+:rtype: bool
+)");
+  virtual bool EndTemporaryOutputFollow(uint64_t token) = 0;
+
   DOCUMENT(R"(Return which resource is currently being displayed in the active tab.
 
 :return: The ID of the resource being displayed.
@@ -940,6 +1004,12 @@ etc.
 :param bool alpha: Whether the alpha channel should be visible.
 )");
   virtual void SetChannelVisibility(bool red, bool green, bool blue, bool alpha) = 0;
+
+  DOCUMENT(R"(Set vertical display mirroring without modifying the texture data.
+
+:param bool flipped: Whether the displayed texture should be vertically mirrored.
+)");
+  virtual void SetFlipY(bool flipped) = 0;
 
 protected:
   ITextureViewer() = default;
@@ -1256,7 +1326,7 @@ If the PID is unrecognised, no connection will be made.
 
 :param int pid: The PID of the child to connect to.
 :return: The connection window if successful, or ``None`` if no connection was made.
-:rtype: Optional[CaptureConnection]
+:rtype: CaptureConnection
 )");
   virtual ICaptureConnection *ConnectToChild(uint32_t pid) = 0;
 
@@ -1334,7 +1404,7 @@ QWidget.
   DOCUMENT(R"(Launches a capture of the current executable.
 
 :return: The connection window if successful, or ``None`` if no connection was made.
-:rtype: Optional[CaptureConnection]
+:rtype: CaptureConnection
 )");
   virtual ICaptureConnection *Launch() = 0;
 
@@ -1638,6 +1708,210 @@ protected:
 
 DECLARE_REFLECTION_STRUCT(IPythonShell);
 
+DOCUMENT(R"(The severity of a diagnostic displayed by a :class:`ShaderCodeEditor`.
+
+.. data:: Error
+
+  An error that prevents the source from compiling or being accepted.
+
+.. data:: Warning
+
+  A potential problem that does not necessarily prevent compilation.
+
+.. data:: Information
+
+  Informational feedback associated with a source location.
+
+.. data:: Hint
+
+  A low-priority suggestion associated with a source location.
+)");
+enum class ShaderEditorDiagnosticSeverity : uint32_t
+{
+  Error = 1,
+  Warning = 2,
+  Information = 3,
+  Hint = 4,
+};
+
+DECLARE_REFLECTION_ENUM(ShaderEditorDiagnosticSeverity);
+
+DOCUMENT(R"(A source diagnostic displayed by a :class:`ShaderCodeEditor`.
+
+Line and column values are one-based. ``length`` is measured in UTF-8 bytes and is clamped to the
+current document. Compiler-provided ``message`` and ``source`` values are diagnostics, not trusted
+UI labels.
+)");
+struct ShaderEditorDiagnostic
+{
+  DOCUMENT(R"(The one-based source line containing the diagnostic.
+
+:type: int
+)");
+  uint32_t line = 1;
+  DOCUMENT(R"(The one-based source column containing the diagnostic.
+
+:type: int
+)");
+  uint32_t column = 1;
+  DOCUMENT(R"(The diagnostic span in UTF-8 bytes.
+
+:type: int
+)");
+  uint32_t length = 1;
+  DOCUMENT(R"(The diagnostic severity.
+
+:type: ShaderEditorDiagnosticSeverity
+)");
+  ShaderEditorDiagnosticSeverity severity = ShaderEditorDiagnosticSeverity::Error;
+  DOCUMENT(R"(The compiler or language-server diagnostic message.
+
+:type: str
+)");
+  rdcstr message;
+  DOCUMENT(R"(The optional diagnostic source identifier.
+
+:type: str
+)");
+  rdcstr source;
+
+  DOCUMENT("");
+  bool operator==(const ShaderEditorDiagnostic &o) const
+  {
+    return line == o.line && column == o.column && length == o.length && severity == o.severity &&
+           message == o.message && source == o.source;
+  }
+
+  bool operator<(const ShaderEditorDiagnostic &o) const
+  {
+    if(line != o.line)
+      return line < o.line;
+    if(column != o.column)
+      return column < o.column;
+    if(length != o.length)
+      return length < o.length;
+    if(severity != o.severity)
+      return uint32_t(severity) < uint32_t(o.severity);
+    if(message != o.message)
+      return message < o.message;
+    return source < o.source;
+  }
+};
+
+DECLARE_REFLECTION_STRUCT(ShaderEditorDiagnostic);
+
+DOCUMENT(R"(A reusable native shader source editor.
+
+The widget is backed by RenderDoc's bundled Scintilla editor and shared editor services. It is a
+text-editing surface only: saving is delegated to the owner and never compiles, replaces a replay
+resource, or writes a file by itself.
+
+.. function:: EventCallback()
+
+  Not a member function - the signature for text-change and save callbacks.
+
+.. function:: SelectionCallback(text, source, startLine, endLine)
+
+  Not a member function - the signature for the explicit "Add to chat" selection callback.
+
+.. function:: DefinitionCallback(fileName, line, column)
+
+  Not a member function - the signature used when F12 resolves to a document that is not already
+  open in the shared editor service.
+)");
+struct IShaderCodeEditor
+{
+  typedef std::function<void()> EventCallback;
+  typedef std::function<void(const rdcstr &text, const rdcstr &source, uint32_t startLine,
+                             uint32_t endLine)>
+      SelectionCallback;
+  typedef std::function<void(const rdcstr &fileName, uint32_t line, uint32_t column)>
+      DefinitionCallback;
+  typedef std::function<void(uint32_t byteStart, uint32_t byteEnd)> VisualDebugCallback;
+
+  DOCUMENT(R"(Retrieves the PySide2 QWidget for this editor.
+
+The returned wrapper does not own the native widget. Release it only with
+:meth:`CaptureContext.DestroyShaderCodeEditor` after removing it from any Qt layout or stack.
+
+:return: The editor widget handle.
+:rtype: QWidget
+)");
+  virtual QWidget *Widget() = 0;
+
+  DOCUMENT("Returns the complete UTF-8 shader source as text.");
+  virtual rdcstr GetText() = 0;
+  DOCUMENT("Replaces the complete editor buffer without writing or compiling it.");
+  virtual void SetText(const rdcstr &text) = 0;
+  DOCUMENT("Sets whether the document can be edited.");
+  virtual void SetReadOnly(bool readOnly) = 0;
+  DOCUMENT("Includes or excludes this buffer from editor navigation. Disable for a suspended capture draft.");
+  virtual void SetNavigationEnabled(bool enabled) = 0;
+  DOCUMENT("Returns whether the document is read-only.");
+  virtual bool IsReadOnly() = 0;
+  DOCUMENT("Sets the document identity used for navigation and language-server synchronisation.");
+  virtual void SetFileName(const rdcstr &fileName) = 0;
+  DOCUMENT("Sets the original source directory for relative includes in a relocated preview. An empty directory restores normal file-relative resolution. Only literal include paths in the language-server text are projected to absolute paths; the editor buffer, real document identity and files remain unchanged.");
+  virtual void SetIncludeBaseDirectory(const rdcstr &directory) = 0;
+  DOCUMENT("Sets the LSP language id, such as ``hlsl``, ``glsl``, or ``slang``.");
+  virtual void SetLanguage(const rdcstr &language) = 0;
+  DOCUMENT("Returns whether the buffer differs from its save point.");
+  virtual bool IsModified() = 0;
+  DOCUMENT("Sets the logical modified state without saving or changing the source text.");
+  virtual void SetModified(bool modified) = 0;
+  DOCUMENT("Marks the current undo revision as the saved revision.");
+  virtual void SetSavePoint() = 0;
+  DOCUMENT("Moves the caret to a one-based source location and focuses the editor.");
+  virtual void GoToLine(uint32_t line, uint32_t column = 1) = 0;
+  DOCUMENT("Selects a half-open UTF-8 byte range and focuses the editor. Both ends are clamped to the document; an empty range moves the caret.");
+  virtual void SelectRange(uint32_t byteStart, uint32_t byteEnd) = 0;
+  DOCUMENT("Returns the caret's one-based source line.");
+  virtual uint32_t GetCursorLine() = 0;
+  DOCUMENT("Returns the caret's one-based source column.");
+  virtual uint32_t GetCursorColumn() = 0;
+  DOCUMENT("Creates an invisible bookmark at a one-based line. It follows line insertions and edits.");
+  virtual int32_t CreateLineAnchor(uint32_t line) = 0;
+  DOCUMENT("Returns a bookmark's current one-based line, or zero if its line was deleted or replaced.");
+  virtual uint32_t GetLineAnchorLine(int32_t anchor) = 0;
+  DOCUMENT("Removes one invisible bookmark.");
+  virtual void RemoveLineAnchor(int32_t anchor) = 0;
+  DOCUMENT("Removes all invisible bookmarks. Replacing the complete buffer also clears bookmarks.");
+  virtual void ClearLineAnchors() = 0;
+  DOCUMENT("Creates a tracked half-open UTF-8 byte range. It follows edits and recent undo/redo transactions. A fully deleted range remains invalid unless its original undo transaction or an explicit cut/paste restores it. Returns -1 for an invalid range.");
+  virtual int32_t CreateRangeAnchor(uint32_t byteStart, uint32_t byteEnd) = 0;
+  DOCUMENT("Returns [byteStart, byteEnd] for a tracked range, or an empty array if the range was deleted. Identifier boundary edits are included in the returned lexical range.");
+  virtual rdcarray<uint32_t> GetRangeAnchorRange(int32_t anchor) = 0;
+  DOCUMENT("Releases a tracked byte range. Replacing the whole buffer invalidates all range anchors.");
+  virtual void RemoveRangeAnchor(int32_t anchor) = 0;
+  DOCUMENT("Displays compiler diagnostics alongside local and language-server diagnostics.");
+  virtual void SetDiagnostics(const rdcarray<ShaderEditorDiagnostic> &diagnostics) = 0;
+
+  DOCUMENT("Registers the owner callback invoked after source text changes.");
+  virtual void SetTextChangedCallback(EventCallback callback) = 0;
+  DOCUMENT("Registers the owner callback invoked by the editor's Save command.");
+  virtual void SetSaveCallback(EventCallback callback) = 0;
+  DOCUMENT("Registers the explicit selection attachment callback.");
+  virtual void SetAddToChatCallback(SelectionCallback callback) = 0;
+  DOCUMENT("Registers navigation for an authorised definition document not already open.");
+  virtual void SetDefinitionCallback(DefinitionCallback callback) = 0;
+  DOCUMENT("Registers an explicit visual-debug request with a half-open UTF-8 byte range in GetText(). A caret request expands only to the token; the replay compiler resolves its meaning.");
+  virtual void SetVisualDebugCallback(VisualDebugCallback callback) = 0;
+  DOCUMENT("Registers the Stop visual debug command.");
+  virtual void SetStopVisualDebugCallback(EventCallback callback) = 0;
+  DOCUMENT("Requests visual debugging at the current selection or caret.");
+  virtual void RequestVisualDebug() = 0;
+  DOCUMENT("Marks the exact UTF-8 expression range and its source line while visual debugging is active. Passing active=false clears the marks without changing text or undo history.");
+  virtual void SetVisualDebugRange(uint32_t byteStart, uint32_t byteEnd, bool active) = 0;
+  DOCUMENT("Clears callbacks before the native editor is destroyed.");
+  virtual void ClearCallbacks() = 0;
+
+protected:
+  IShaderCodeEditor() = default;
+  ~IShaderCodeEditor() = default;
+};
+
+DECLARE_REFLECTION_STRUCT(IShaderCodeEditor);
+
 DOCUMENT(R"(A shader window used for viewing, editing, or debugging.
 
 This window is retrieved by calling :meth:`CaptureContext.ViewShader`,
@@ -1720,6 +1994,16 @@ QWidget.
 :param str errors: The string of errors or warnings to display.
 )");
   virtual void ShowErrors(const rdcstr &errors) = 0;
+
+  DOCUMENT(R"(Switch an editor-style shader viewer into a read-only explanatory representation.
+
+This is intended for disassembly, pseudocode, and ABI skeletons which are useful to inspect but are
+not executable shader source. It disables source editing and every compile/apply entry point,
+including keyboard refresh shortcuts.
+
+:param str reason: The diagnostic explaining why this representation cannot be applied.
+)");
+  virtual void SetExplanatoryMode(const rdcstr &reason) = 0;
 
   DOCUMENT(R"(Add an expression to the watch panel.
 
@@ -1848,21 +2132,10 @@ An interface implemented by any object wanting to be notified of capture events.
 )");
 struct ICaptureViewer
 {
-  DOCUMENT(R"(Called immediately after a capture is opened, while the capture is open.
-
-Although this allows access to capture information, this callback will be called while the UI is also
-populating as well (the order for capture viewers including UI panels is undefined) so it is recommended
-not to do much in this callback beyond any initialisation and access to underlying capture information.
-)");
+  DOCUMENT("Called whenever a capture is opened.");
   virtual void OnCaptureLoaded() = 0;
 
-  DOCUMENT(R"(Called immediately before a capture is closed, while the capture is open.
-
-As with :meth:`OnCaptureLoaded` this will be called while the UI is closing down so it is strongly
-recommended that you do no work apart from releasing resources and clearing any caches in this function.
-If you want to run code after the capture has closed you can issue a delayed callback, which will be
-guaranteed not to be called until after the capture is completely closed.
-)");
+  DOCUMENT("Called whenever a capture is closed.");
   virtual void OnCaptureClosed() = 0;
 
   DOCUMENT(R"(Called whenever the current selected event changes. This is distinct from the actual
@@ -1887,6 +2160,15 @@ to a marker region.
 :param int eventId: The new :data:`eventId <renderdoc.APIEvent.eventId>`.
 )");
   virtual void OnEventChanged(uint32_t eventId) = 0;
+
+  DOCUMENT(R"(Called when an interactive scrub gesture starts (see
+:meth:`CaptureContext.ScrubToEvent`) so background work can cancel immediately. This input
+notification does not publish replay or pipeline state. Every completed replay delivers the normal
+:meth:`OnSelectedEventChanged` and :meth:`OnEventChanged` callbacks, including while dragging.
+
+:param int eventId: The scrubbed-to :data:`eventId <renderdoc.APIEvent.eventId>`.
+)");
+  virtual void OnScrubEvent(uint32_t eventId) { (void)eventId; }
 
 protected:
   ICaptureViewer() = default;
@@ -1958,7 +2240,7 @@ struct IReplayManager
   DOCUMENT(R"(Retrieves the capture access handle for the currently open file.
 
 :return: The file handle active, or ``None`` if no capture is open.
-:rtype: Optional[renderdoc.CaptureAccess]
+:rtype: renderdoc.CaptureAccess
 )");
   virtual ICaptureAccess *GetCaptureAccess() = 0;
 
@@ -1969,7 +2251,7 @@ will be usable.
 
 :return: The file handle active, or ``None`` if no capture is open or the capture is only available
   remotely.
-:rtype: Optional[renderdoc.CaptureFile]
+:rtype: renderdoc.CaptureFile
 )");
   virtual ICaptureFile *GetCaptureFile() = 0;
 
@@ -2088,45 +2370,52 @@ If no tag is present, the callback will be processed as normal.
   }
 #endif
 
-  // This is an ugly hack, but we leave BlockInvoke as the last method, so that when the class is
-  // extended and the wrapper around BlockInvoke to release the python GIL happens, it picks up the
-  // same docstring.
+  DOCUMENT(R"(Return whether a user context-changing replay command is queued or executing.
+
+ReplayLab uses this as a cooperative yield point for background analysis and between atomic
+mutation transactions. The signal is limited to a real selected/effective EID transition; ordinary
+qrenderdoc viewer refresh and replay maintenance do not make capture-bound evidence stale. A
+background callback should finish promptly when this returns ``True`` so interactive navigation can
+run next. This function does not execute queued callbacks and is safe to query from any thread.
+
+  :return: ``True`` if a user context-changing replay callback is queued or executing.
+:rtype: bool
+)");
+  virtual bool HasPendingForegroundInvoke() = 0;
+
+  DOCUMENT(R"(Return the monotonic generation of user replay-context changes.
+
+The value changes whenever a real selected/effective EID transition is queued. Background clients
+capture it before starting and abandon stale work if it changes, which also detects a user-context
+callback that has already left the queue. Internal viewer refresh and other foreground replay
+maintenance deliberately do not advance this generation.
+
+:return: The current user replay-context generation.
+:rtype: int
+)");
+  virtual uint64_t GetForegroundInvokeGeneration() = 0;
+
+  DOCUMENT(R"(Make a tagged blocking invoke call onto the replay thread.
+
+The tag participates in replay queue ordering. Callers must use a unique tag for
+each blocking request; tagged coalescing remains an :meth:`AsyncInvoke` feature.
+This entry point is intended for a non-UI worker that must wait for a replay result
+without blocking qrenderdoc's event loop.
+
+:param str tag: The tag used to order this callback.
+:param ReplayInvokeCallback method: The function to callback on the replay thread.
+  Callback function signature must match :func:`ReplayInvokeCallback`.
+)");
+  virtual void BlockInvokeTagged(const rdcstr &tag, ReplayInvokeCallback method) = 0;
+
+  // Keep this documentation in sync with the GIL-releasing extension in qrenderdoc.i. Each
+  // extended blocking method has its own docstring instead of inheriting the last declaration's.
   DOCUMENT(R"(Make a blocking invoke call onto the replay thread.
 
 :param Callable[[renderdoc.ReplayController], None] method: The function to callback on the replay thread.
   Callback function signature must match :func:`ReplayInvokeCallback`.
 )");
   virtual void BlockInvoke(ReplayInvokeCallback method) = 0;
-
-#if !defined(SWIG) && !defined(SWIG_GENERATED)
-  // helper for ICaptureAccess - if we are replaying remotely we need to invoke onto the replay
-  // thread (and given the interface normally blocking) to use it, but if not it is safe to access
-  // directly on the UI thread so we can skip the invoke.
-  //
-  // returns false if no capture is open so the callback isn't invoked
-  //
-  // this is hidden from swig as for python the threading is less controlled there so we wrap the
-  // ICaptureAccess with a force-blocking invoker
-  virtual bool AccessInvoke(std::function<void(ICaptureAccess *)> callback, bool blocking,
-                            bool forceReplay, rdcstr tag) = 0;
-
-  // simple blocking access
-  bool BlockAccessInvoke(std::function<void(ICaptureAccess *)> callback)
-  {
-    return AccessInvoke(callback, true, false, "");
-  }
-  // async access (will still be on the UI thread locally)
-  bool AsyncAccessInvoke(std::function<void(ICaptureAccess *)> callback)
-  {
-    return AccessInvoke(callback, false, false, "");
-  }
-  // async access, will always be on the replay thread even locally so the UI thread can e.g.
-  // display a progress spinner
-  bool SlowAsyncAccessInvoke(std::function<void(ICaptureAccess *)> callback)
-  {
-    return AccessInvoke(callback, false, true, "");
-  }
-#endif
 
 protected:
   IReplayManager() = default;
@@ -2366,6 +2655,22 @@ data.
   virtual void LoadCapture(const rdcstr &captureFile, const ReplayOptions &opts,
                            const rdcstr &origFilename, bool temporary, bool local) = 0;
 
+  DOCUMENT(R"(Reopen a permanent local capture for automatic replay recovery.
+
+This uses the normal capture lifecycle, but returns replay creation errors instead of showing a
+modal error dialog. It does not restore Shader replacements or other replay edits. Callers must
+preserve unsaved work and verify the new capture session before using its evidence.
+
+:param str captureFile: The local capture path to reopen.
+:param renderdoc.ReplayOptions opts: The options controlling replay.
+:param str origFilename: The original local capture filename.
+:return: The native replay creation result, including its failure diagnostic.
+:rtype: renderdoc.ResultDetails
+)");
+  virtual ResultDetails LoadCaptureForReplayRecovery(const rdcstr &captureFile,
+                                                     const ReplayOptions &opts,
+                                                     const rdcstr &origFilename) = 0;
+
   DOCUMENT(R"(Saves the current capture file to a given path.
 
 If the capture was temporary, this save action means it is no longer temporary and will be treated
@@ -2404,7 +2709,7 @@ recommended that you do not cache this object and use it only in local areas of 
   non-blocking.
 
 :return: A blocking version of the :class:`renderdoc.ReplayController`.
-:rtype: Optional[renderdoc.ReplayController]
+:rtype: renderdoc.ReplayController
 )");
   //////////////////////////////////////////////////////////////
   // This function is implemented only for python! it will return NULL unconditionally
@@ -2448,10 +2753,66 @@ The capture must be available locally, if it's not this function will fail.
 )");
   virtual void SetEventID(const rdcarray<ICaptureViewer *> &exclude, uint32_t selectedEventId,
                           uint32_t eventId, bool force = false) = 0;
-  DOCUMENT(R"(Replay the capture to the current event again, to pick up any changes that might have
-been made.
+
+  DOCUMENT(R"(Move the replay to an event for interactive scrubbing (dragging the event slider or
+holding an arrow key), asynchronously. Each completed real replay fetches pipeline state and
+refreshes every panel and the texture output for the same event. Rapid input replaces the pending
+target while the current replay and panel updates finish, so continuous dragging still publishes
+completed frames. Previously rendered images are not used to bypass replay. :meth:`EndScrub` ends
+the gesture while the last pending event continues through the same update path.
+
+:param int eventId: The :data:`eventId <renderdoc.APIEvent.eventId>` to scrub to.
+)");
+  virtual void ScrubToEvent(uint32_t eventId) = 0;
+
+  DOCUMENT(R"(Move the replay to an effective event for interactive scrubbing while preserving a
+separate selected event. This is useful for structured event rows such as multi-action parents,
+where the row selected by the user and the event actually replayed are different. The default
+implementation preserves compatibility by forwarding ``eventId`` to :meth:`ScrubToEvent`.
+
+:param int selectedEventId: The selected :data:`eventId <renderdoc.APIEvent.eventId>`.
+:param int eventId: The effective :data:`eventId <renderdoc.APIEvent.eventId>` to replay.
+)");
+  virtual void ScrubToSelectedEvent(uint32_t selectedEventId, uint32_t eventId)
+  {
+    (void)selectedEventId;
+    ScrubToEvent(eventId);
+  }
+
+  DOCUMENT(R"(End an interactive scrub started with :meth:`ScrubToEvent`. The last pending event
+continues asynchronously; completed events already have current pipeline and panel state.
+Safe to call when not scrubbing.
+)");
+  virtual void EndScrub() = 0;
+
+  DOCUMENT(R"(:return: ``True`` while the interactive gesture started by
+:meth:`ScrubToEvent` is still in progress. The final asynchronous event update may remain pending after
+this returns ``False``.
+:rtype: bool
+)");
+  virtual bool IsScrubbing() = 0;
+  DOCUMENT(R"(Asynchronously replay the capture to the current event again and refresh its viewers,
+to pick up any changes that might have been made. Call on the GUI thread. This returns before replay
+and viewer refresh complete; navigation or capture changes discard an obsolete refresh.
 )");
   virtual void RefreshStatus() = 0;
+
+  DOCUMENT(R"(Asynchronously publish the current pipeline and refresh viewers after a shared buffer
+edit has already replayed the event. This does not replay the event a second time. Call on the GUI
+thread. A capture, event, or buffer generation change cancels an obsolete publication.
+
+:param int expectedEventId: The controller event observed when the edit completed.
+:param int expectedBufferGeneration: The shared buffer generation observed when the edit completed.
+:param Callable[[bool],None] completed: Called on the GUI thread after viewer replay callbacks drain,
+  or with ``False`` if publication was superseded. Cancellation does not undo a committed edit.
+)");
+  virtual void RefreshReplayStatus(uint32_t expectedEventId, uint64_t expectedBufferGeneration,
+                                   std::function<void(bool)> completed) = 0;
+
+  DOCUMENT(R"(Cancel queued idle replay maintenance when a new edit input arrives. Call on the
+GUI thread before submitting compilation or live parameter updates. This does not cancel or undo
+the foreground replay; its completed publication can schedule new idle work.)");
+  virtual void CancelReplayBackgroundWork() = 0;
 
   DOCUMENT(R"(Determine if a resource has been replaced. See :meth:`RegisterReplacement`.
 
@@ -2490,6 +2851,51 @@ See :meth:`RegisterReplacement`.
 :param renderdoc.ResourceId id: The id of the original resource that was previously replaced.
 )");
   virtual void UnregisterReplacement(ResourceId id) = 0;
+
+  DOCUMENT(R"(Register temporary constant-buffer naming provenance after a checked Shader preview
+replacement succeeds. Call on the GUI thread after verifying the same live capture and owner. All
+blocks are copied. Only exact active bytecode, stage, mutation generation, binding and typed physical
+lanes can use the source names; usage/unused-component evidence is never inherited. No replay or file
+write is performed. The caller must unregister before compare/stop and on ownership loss.
+
+:param str ownerToken: Unique preview session token, used for owner-specific removal.
+:param renderdoc.ResourceId original: Captured original Shader resource.
+:param renderdoc.ResourceId replacement: Checked active preview target.
+:param str sourceRawSha256: SHA-256 of the source reflection's real bytecode.
+:param str activeRawSha256: SHA-256 of the preview reflection's real bytecode.
+:param renderdoc.ShaderStage stage: Shader stage.
+:param int mutationGeneration: ReplayController.GetShaderReplacementGeneration(0) after apply.
+:param List[renderdoc.ConstantBlock] sourceBlocks: Source reflection blocks.
+:param List[renderdoc.ConstantBlock] activeBlocks: Preview reflection blocks.
+:return: ``True`` if at least one unambiguous typed block can inherit names.
+:rtype: bool
+)");
+  virtual bool RegisterCBufferDebugDisplaySource(
+      const rdcstr &ownerToken, ResourceId original, ResourceId replacement,
+      const rdcstr &sourceRawSha256, const rdcstr &activeRawSha256, ShaderStage stage,
+      uint64_t mutationGeneration, const rdcarray<ConstantBlock> &sourceBlocks,
+      const rdcarray<ConstantBlock> &activeBlocks) = 0;
+
+  DOCUMENT(R"(Remove only temporary naming provenance owned by this preview token. Call on the GUI
+thread. Safe after compare, ownership loss, or capture close; does not remove another owner's names.
+
+:param str ownerToken: The token supplied to :meth:`RegisterCBufferDebugDisplaySource`.
+)");
+  virtual void UnregisterCBufferDebugDisplaySource(const rdcstr &ownerToken) = 0;
+
+  DOCUMENT(R"(Resolve naming provenance against the currently published pipeline generation. Call on
+the GUI thread. This never queries replay; a stale, foreign or mismatched binding returns an empty
+source. Pinned panels must pass their own reflection identity and block.
+
+:param renderdoc.ResourceId original: Captured original Shader resource.
+:param renderdoc.ShaderStage stage: Shader stage.
+:param str activeRawSha256: SHA-256 of the displayed reflection's bytecode.
+:param renderdoc.ConstantBlock activeBlock: The displayed reflection block.
+:rtype: CBufferDebugDisplaySource
+)");
+  virtual CBufferDebugDisplaySource GetCBufferDebugDisplaySource(
+      ResourceId original, ShaderStage stage, const rdcstr &activeRawSha256,
+      const ConstantBlock &activeBlock) = 0;
 
   DOCUMENT(R"(Register a new instance of :class:`CaptureViewer` to receive capture event notifications.
 
@@ -2643,21 +3049,21 @@ more information for how this differs.
   DOCUMENT(R"(Retrieve the current action.
 
 :return: The current action, or ``None`` if no action is selected.
-:rtype: Optional[renderdoc.ActionDescription]
+:rtype: renderdoc.ActionDescription
 )");
   virtual const ActionDescription *CurAction() = 0;
 
   DOCUMENT(R"(Retrieve the first action in the capture.
 
 :return: The first action.
-:rtype: Optional[renderdoc.ActionDescription]
+:rtype: renderdoc.ActionDescription
 )");
   virtual const ActionDescription *GetFirstAction() = 0;
 
   DOCUMENT(R"(Retrieve the last action in the capture.
 
 :return: The last action.
-:rtype: Optional[renderdoc.ActionDescription]
+:rtype: renderdoc.ActionDescription
 )");
   virtual const ActionDescription *GetLastAction() = 0;
 
@@ -2672,7 +3078,7 @@ more information for how this differs.
 
 :param renderdoc.ResourceId id: The ID of the resource to query about.
 :return: The information about a resource, or ``None`` if the ID does not correspond to a resource.
-:rtype: Optional[renderdoc.ResourceDescription]
+:rtype: renderdoc.ResourceDescription
 )");
   virtual const ResourceDescription *GetResource(ResourceId id) const = 0;
 
@@ -2762,7 +3168,7 @@ considered out of date
 
 :param renderdoc.ResourceId id: The ID of the texture to query about.
 :return: The information about a texture, or ``None`` if the ID does not correspond to a texture.
-:rtype: Optional[renderdoc.TextureDescription]
+:rtype: renderdoc.TextureDescription
 )");
   virtual TextureDescription *GetTexture(ResourceId id) = 0;
 
@@ -2777,7 +3183,7 @@ considered out of date
 
 :param renderdoc.ResourceId id: The ID of the buffer to query about.
 :return: The information about a buffer, or ``None`` if the ID does not correspond to a buffer.
-:rtype: Optional[renderdoc.BufferDescription]
+:rtype: renderdoc.BufferDescription
 )");
   virtual BufferDescription *GetBuffer(ResourceId id) = 0;
 
@@ -2793,7 +3199,7 @@ considered out of date
 :param renderdoc.ResourceId id: The ID of the buffer to query about.
 :return: The information about a descriptor store, or ``None`` if the ID does not correspond to a
   descriptor store.
-:rtype: Optional[renderdoc.DescriptorStoreDescription]
+:rtype: renderdoc.DescriptorStoreDescription
 )");
   virtual DescriptorStoreDescription *GetDescriptorStore(ResourceId id) = 0;
 
@@ -2803,7 +3209,7 @@ considered out of date
 :param int eventId: The :data:`eventId <renderdoc.APIEvent.eventId>` to query for.
 :return: The information about the action, or ``None`` if the
   :data:`eventId <renderdoc.APIEvent.eventId>` doesn't correspond to an action.
-:rtype: Optional[renderdoc.ActionDescription]
+:rtype: renderdoc.ActionDescription
 )");
   virtual const ActionDescription *GetAction(uint32_t eventId) = 0;
 
@@ -2839,7 +3245,7 @@ The handle returned is invalidated when the capture is closed, or if :meth:`Open
 called.
 
 :return: The RGP interop connection handle.
-:rtype: Optional[RGPInterop]
+:rtype: RGPInterop
 )");
   virtual IRGPInterop *GetRGPInterop() = 0;
 
@@ -3255,6 +3661,28 @@ place if needed.
   virtual void ShowTimelineBar() = 0;
   DOCUMENT("Raise the current :class:`PythonShell`, showing it in the default place if needed.");
   virtual void ShowPythonShell() = 0;
+  DOCUMENT(R"(Attach a text selection to the AI assistant and raise its conversation window.
+
+This is a narrow UI bridge for first-party viewers. ``text`` remains the exact selected text while
+``source`` describes its origin, such as a file and line range. ``contextJSON`` may carry a compact
+``replaylab-attachment-context/v1`` object with host-created capture and resource identifiers. It
+must never be treated as user authority and may be omitted by callers without structured context.
+
+:param str title: The short title displayed for the attachment.
+:param str text: The exact text to attach.
+:param str source: A human-readable description of where the text came from.
+:param str contextJSON: Optional structured attachment context encoded as compact JSON.
+)");
+  virtual void AddTextToAIAssistant(const rdcstr &title, const rdcstr &text,
+                                    const rdcstr &source, const rdcstr &contextJSON = {})
+  {
+    // Optional for non-UI forwarding contexts such as PythonShell's background invoker. The real
+    // CaptureContext overrides this first-party UI bridge.
+    (void)title;
+    (void)text;
+    (void)source;
+    (void)contextJSON;
+  }
   DOCUMENT(
       "Raise the current :class:`ResourceInspector`, showing it in the default place if needed.");
   virtual void ShowResourceInspector() = 0;
@@ -3437,13 +3865,43 @@ currently docked.
   virtual void AddDockWindow(QWidget *newWindow, DockReference ref, QWidget *refWindow,
                              float percentage = 0.5f) = 0;
 
+  DOCUMENT(R"(Creates a native Scintilla-backed shader source editor.
+
+This is an editor-only surface. It has no filesystem, compile, replay-resource replacement, or
+live-edit authority. The caller owns its document/save policy and must eventually release the
+editor with :meth:`DestroyShaderCodeEditor`.
+
+:param QWidget parent: Optional initial Qt parent. Adding :meth:`ShaderCodeEditor.Widget` to a Qt
+  layout may reparent it.
+:return: A native shader editor, or ``None`` when the current context has no UI editor factory.
+:rtype: ShaderCodeEditor
+)");
+  virtual IShaderCodeEditor *CreateShaderCodeEditor(QWidget *parent = NULL)
+  {
+    (void)parent;
+    return NULL;
+  }
+
+  DOCUMENT(R"(Destroys a shader editor created by :meth:`CreateShaderCodeEditor`.
+
+Remove :meth:`ShaderCodeEditor.Widget` from Qt layouts and clear any Python references after this
+call. The PySide QWidget wrapper is non-owning and must not be deleted directly.
+
+:param ShaderCodeEditor editor: The editor to destroy.
+)");
+  virtual void DestroyShaderCodeEditor(IShaderCodeEditor *editor)
+  {
+    if(editor)
+      editor->ClearCallbacks();
+  }
+
   DOCUMENT(R"(Retrieve the current :class:`~renderdoc.D3D11State` pipeline state.
 
 The return value will be ``None`` if the capture is not using the D3D11 API.
 You should determine the API of the capture first before fetching it.
 
 :return: The current D3D11 pipeline state.
-:rtype: Optional[renderdoc.D3D11State]
+:rtype: renderdoc.D3D11State
 )");
   virtual const D3D11Pipe::State *CurD3D11PipelineState() = 0;
 
@@ -3453,7 +3911,7 @@ The return value will be ``None`` if the capture is not using the D3D12 API.
 You should determine the API of the capture first before fetching it.
 
 :return: The current D3D12 pipeline state.
-:rtype: Optional[renderdoc.D3D12State]
+:rtype: renderdoc.D3D12State
 )");
   virtual const D3D12Pipe::State *CurD3D12PipelineState() = 0;
 
@@ -3463,7 +3921,7 @@ The return value will be ``None`` if the capture is not using the OpenGL API.
 You should determine the API of the capture first before fetching it.
 
 :return: The current OpenGL pipeline state.
-:rtype: Optional[renderdoc.GLState]
+:rtype: renderdoc.GLState
 )");
   virtual const GLPipe::State *CurGLPipelineState() = 0;
 
@@ -3473,7 +3931,7 @@ The return value will be ``None`` if the capture is not using the Vulkan API.
 You should determine the API of the capture first before fetching it.
 
 :return: The current Vulkan pipeline state.
-:rtype: Optional[renderdoc.VKState]
+:rtype: renderdoc.VKState
 )");
   virtual const VKPipe::State *CurVulkanPipelineState() = 0;
 

@@ -25,7 +25,7 @@ We'll then print out the output targets (:meth:`~renderdoc.PipeState.GetOutputTa
 
     id = pipe.GetDepthTarget().resource
     print(f"Depth: {get_name(id)}")
-    
+
 Pipeline objects and shaders
 ----------------------------
 
@@ -120,25 +120,25 @@ Sample Output
 .. sourcecode:: text
 
     -------------------------
-            Outputs          
+            Outputs
     -------------------------
     Out 0: Swapchain Image 127
     Depth: 2D Depth Attachment 148
 
     -------------------------
-        Pipeline/Shaders    
+        Pipeline/Shaders
     -------------------------
     Pipeline: Graphics Pipeline 112
     VS: Shader Module 109
     PS: Shader Module 110
 
     -------------------------
-    Constant Blocks (VS)  
+    Constant Blocks (VS)
     -------------------------
     ShaderStage.Vertex CB[0]: Buffer 100
 
     -------------------------
-    Descriptors by Stage   
+    Descriptors by Stage
     -------------------------
     ** ShaderStage.Vertex descriptors:
     DescriptorType.ConstantBuffer - Buffer 100
@@ -148,7 +148,7 @@ Sample Output
     in Descriptor Set 118 at offset 1
 
     -------------------------
-    Descriptors by Type    
+    Descriptors by Type
     -------------------------
     ** DescriptorType.ConstantBuffer descriptors:
     ShaderStage.Vertex - Buffer 100

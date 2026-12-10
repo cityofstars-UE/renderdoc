@@ -34,6 +34,7 @@ class GLPipelineStateViewer;
 
 class QXmlStreamWriter;
 
+class ComputeDebugSelector;
 class RDLabel;
 class RDTreeWidget;
 class RDTreeWidgetItem;
@@ -63,6 +64,8 @@ public:
 
   void SelectPipelineStage(PipelineStage stage);
   ResourceId GetResource(RDTreeWidgetItem *item);
+  bool GetTextureHistoryDetails(RDTreeWidgetItem *item, Subresource &subresource,
+                                CompType &typeCast);
 
 private slots:
   // automatic slots
@@ -83,10 +86,15 @@ private slots:
   void ubo_itemActivated(RDTreeWidgetItem *item, int column);
   void vertex_leave(QEvent *e);
 
+  void on_computeDebugSelector_clicked();
+  void computeDebugSelector_beginDebug(const rdcfixedarray<uint32_t, 3> &group,
+                                       const rdcfixedarray<uint32_t, 3> &thread);
+
 private:
   Ui::GLPipelineStateViewer *ui;
   ICaptureContext &m_Ctx;
   PipelineStateViewer &m_Common;
+  ComputeDebugSelector *m_ComputeDebugSelector;
 
   QString MakeGenericValueString(uint32_t compCount, CompType compType,
                                  const GLPipe::VertexAttribute &val);
@@ -98,7 +106,8 @@ private:
   void addUBORow(const Descriptor &descriptor, uint32_t reg, uint32_t index,
                  const ConstantBlock *shaderBind, bool usedSlot, RDTreeWidget *ubos);
   void addImageSamplerRow(const Descriptor &descriptor, const SamplerDescriptor &samplerDescriptor,
-                          uint32_t reg, const ShaderResource *shaderTex, bool usedSlot,
+                          uint32_t reg, const ShaderResource *shaderTex,
+                          const ShaderSampler *shaderSamp, bool usedSlot,
                           const GLPipe::TextureCompleteness *texCompleteness,
                           RDTreeWidgetItem *textures, RDTreeWidgetItem *samplers);
   void addReadWriteRow(const Descriptor &descriptor, uint32_t reg, uint32_t index,

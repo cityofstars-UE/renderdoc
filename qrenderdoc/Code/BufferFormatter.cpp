@@ -1203,6 +1203,7 @@ ParsedFormat BufferFormatter::ParseFormatString(const QString &formatString, uin
 
           for(const Annotation &annot : annotations)
           {
+            // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
             if(annot.name == lit("flags") || annot.name == lit("mask"))
             {
               cur->structDef.type.flags |= ShaderVariableFlags::BinaryDisplay;
@@ -1778,7 +1779,9 @@ ParsedFormat BufferFormatter::ParseFormatString(const QString &formatString, uin
       // if we have a matrix and it's not GL style, then typeAxB means A rows and B columns
       // for GL matAxB that means A columns and B rows. This is in contrast to typeA which means A
       // columns for HLSL and A columns for GLSL, hence only the swap for matrices
+      // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
       const bool glmatrix = basetype.size() <= 4 && basetype.endsWith(lit("mat"));
+      // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
       if(!match.captured(lit("mat")).isEmpty() && !glmatrix)
       {
         vecMatSizeSuffix = match.captured(lit("vec")) + match.captured(lit("mat"));
@@ -1792,6 +1795,7 @@ ParsedFormat BufferFormatter::ParseFormatString(const QString &formatString, uin
       }
 
       // check for square matrix declarations like 'mat4' and 'mat3'
+      // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
       if(glmatrix && match.captured(lit("mat")).isEmpty())
       {
         secondDim = firstDim;
@@ -1799,6 +1803,7 @@ ParsedFormat BufferFormatter::ParseFormatString(const QString &formatString, uin
       }
 
       // check for square matrix declarations like 'mat4' and 'mat3'
+      // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
       if(glmatrix && match.captured(lit("mat")).isEmpty())
         secondDim = firstDim;
 
@@ -5318,6 +5323,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("imat3x2 a;"), 0, true);
 
     expected_type = int_type;
@@ -5333,6 +5339,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("imat2x3 a;"), 0, true);
 
     expected_type = int_type;
@@ -5347,6 +5354,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("imat3 a;"), 0, true);
 
     expected_type = int_type;
@@ -5362,6 +5370,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("umat3x2 a;"), 0, true);
 
     expected_type = uint_type;
@@ -5377,6 +5386,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("umat2x3 a;"), 0, true);
 
     expected_type = uint_type;
@@ -5391,6 +5401,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("umat3 a;"), 0, true);
 
     expected_type = uint_type;
@@ -5406,6 +5417,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("dmat3x2 a;"), 0, true);
 
     expected_type = double_type;
@@ -5421,6 +5433,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("dmat2x3 a;"), 0, true);
 
     expected_type = double_type;
@@ -5435,6 +5448,7 @@ TEST_CASE("Buffer format parsing", "[formatter]")
     REQUIRE(parsed.fixed.type.members.size() == 1);
     CHECK((parsed.fixed.type.members[0].type == expected_type));
 
+    // i18n-ignore: Buffer-format syntax used by the parser or its unit tests.
     parsed = BufferFormatter::ParseFormatString(lit("dmat3 a;"), 0, true);
 
     expected_type = double_type;

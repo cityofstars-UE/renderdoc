@@ -1120,7 +1120,7 @@ shader and generate new debug states.
 
 If this is ``None`` then the trace is invalid.
 
-:type: Optional[ShaderDebugger]
+:type: ShaderDebugger
 )");
   ShaderDebugger *debugger = NULL;
 
@@ -1865,7 +1865,10 @@ struct ShaderEntryPoint
 
 :type: ShaderStage
 )");
-  ShaderStage stage;
+  // Some container metadata (notably malformed or older DXIL library
+  // metadata) can omit the entry-point stage tag. Keep that state explicit
+  // instead of exposing an uninitialised enum value to replay clients.
+  ShaderStage stage = ShaderStage::Count;
 };
 
 DECLARE_REFLECTION_STRUCT(ShaderEntryPoint);
@@ -2145,7 +2148,9 @@ public:
 
 :type: ShaderStage
 )");
-  ShaderStage stage;
+  // Reflection producers normally set this field. Count is the explicit
+  // unknown sentinel for incomplete or forward-version metadata.
+  ShaderStage stage = ShaderStage::Count;
 
   DOCUMENT(R"(The embedded debugging information.
 

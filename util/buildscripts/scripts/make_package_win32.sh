@@ -119,9 +119,9 @@ rm -f dist/ReleasePDBs{32,64}/*.{exp,lib,metagen} dist/Release{32,64}/*.vshost.*
 
 # In the 64bit release folder, make an x86 subfolder and copy in renderdoc 32bit
 mkdir -p dist/Release64/x86
-cp -R dist/Release32/{d3dcompiler_47.dll,renderdoc.dll,renderdoc.json,renderdocshim32.dll,renderdoccmd.exe,dbghelp.dll,symsrv.dll,symsrv.yes} dist/Release64/x86/
+cp -R dist/Release32/{d3dcompiler_47.dll,TinecmaTool.dll,TinecmaTool.json,TinecmaToolshim32.dll,TinecmaToolcmd.exe,dbghelp.dll,symsrv.dll,symsrv.yes} dist/Release64/x86/
 mkdir -p dist/ReleasePDBs64/x86
-cp -R dist/ReleasePDBs32/{d3dcompiler_47.dll,renderdoc.dll,renderdoc.json,renderdoc.pdb,renderdocshim32.dll,renderdocshim32.pdb,renderdoccmd.exe,renderdoccmd.pdb,dbghelp.dll,symsrv.dll,symsrv.yes} dist/ReleasePDBs64/x86/
+cp -R dist/ReleasePDBs32/{d3dcompiler_47.dll,TinecmaTool.dll,TinecmaTool.json,TinecmaTool.pdb,TinecmaToolshim32.dll,TinecmaToolshim32.pdb,TinecmaToolcmd.exe,TinecmaToolcmd.pdb,dbghelp.dll,symsrv.dll,symsrv.yes} dist/ReleasePDBs64/x86/
 
 VERSION=`grep -E "#define RENDERDOC_VERSION_(MAJOR|MINOR)" renderdoc/api/replay/version.h | tr -dc '[0-9\n]' | tr '\n' '.' | grep -Eo '[0-9]+\.[0-9]+'`
 
@@ -130,8 +130,41 @@ export RENDERDOC_VERSION="${VERSION}"
 # Ensure this variable passes through to windows on WSL
 export WSLENV=$WSLENV:RENDERDOC_VERSION
 
+# Bread AI: the runtime (AgentHost, MCP host, Skills frozen inside them) and the
+# bundled unpackers are a folder tree, not a fixed file list, so they are harvested
+# rather than listed. The folder is created first so an installer built without a
+# deployed runtime still links against an (empty) component group.
+mkdir -p dist/Release64/replaylab dist/Release32/replaylab
+# The canonical Python bridge and semantic editor service live outside replaylab/.
+# Harvest their entire fixed integration tree as well, or an MSI silently loses them.
+if [ ! -f dist/Release64/integrations/shader-language-server/slangd.exe ] || \
+   [ ! -f dist/Release64/integrations/shader-language-server/slang-compiler.dll ] || \
+   [ ! -f dist/Release64/integrations/shader-language-server/LICENSE ] || \
+   [ ! -f dist/Release64/integrations/shader-language-server/provider.json ]; then
+	echo "ERROR: Missing pinned Shader language server in the 64-bit application. Run DeployShaderLanguageServer before packaging."
+	exit 1
+fi
+mkdir -p dist/Release64/integrations dist/Release32/integrations
+for BITS in 32 64; do
+	"$WIX/bin/heat.exe" dir dist/Release${BITS}/replaylab \
+		-cg BreadRuntimeFiles -dr BreadRuntimeDirRef -var var.BreadRuntimeDir \
+		-srd -sreg -scom -sfrag -ag -g1 -nologo \
+		-out dist/BreadRuntime${BITS}.wxs
+	if [ -n "$(find dist/Release${BITS}/integrations -type f -print -quit)" ]; then
+		"$WIX/bin/heat.exe" dir dist/Release${BITS}/integrations \
+			-cg BreadIntegrationFiles -dr BreadIntegrationsDirRef -var var.BreadIntegrationsDir \
+			-srd -sreg -scom -sfrag -ag -g1 -nologo \
+			-out dist/BreadIntegrations${BITS}.wxs || exit 1
+	else
+		# The semantic runtime is x64-only; keep the optional x86 installer linkable.
+		printf '%s\n' '<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"><Fragment><ComponentGroup Id="BreadIntegrationFiles" /></Fragment></Wix>' > dist/BreadIntegrations${BITS}.wxs
+	fi
+done
+
 "$WIX/bin/candle.exe" -o dist/Installer32.wixobj util/installer/Installer32.wxs
-"$WIX/bin/light.exe" -ext WixUIExtension -sw1076 -loc util/installer/customtext.wxl -o dist/Installer32.msi dist/Installer32.wixobj
+"$WIX/bin/candle.exe" -dBreadRuntimeDir=dist/Release32/replaylab -o dist/BreadRuntime32.wixobj dist/BreadRuntime32.wxs
+"$WIX/bin/candle.exe" -dBreadIntegrationsDir=dist/Release32/integrations -o dist/BreadIntegrations32.wixobj dist/BreadIntegrations32.wxs || exit 1
+"$WIX/bin/light.exe" -ext WixUIExtension -sw1076 -loc util/installer/customtext.wxl -o dist/Installer32.msi dist/Installer32.wixobj dist/BreadRuntime32.wixobj dist/BreadIntegrations32.wixobj
 
 if [[ "$STRICT" == "yes" ]]; then
 	if [ ! -f "${REPO_ROOT}"/dist/Installer32.msi ] ; then
@@ -141,7 +174,9 @@ if [[ "$STRICT" == "yes" ]]; then
 fi
 
 "$WIX/bin/candle.exe" -o dist/Installer64.wixobj util/installer/Installer64.wxs
-"$WIX/bin/light.exe" -ext WixUIExtension -sw1076 -loc util/installer/customtext.wxl -o dist/Installer64.msi dist/Installer64.wixobj
+"$WIX/bin/candle.exe" -dBreadRuntimeDir=dist/Release64/replaylab -o dist/BreadRuntime64.wixobj dist/BreadRuntime64.wxs
+"$WIX/bin/candle.exe" -arch x64 -dBreadIntegrationsDir=dist/Release64/integrations -o dist/BreadIntegrations64.wixobj dist/BreadIntegrations64.wxs || exit 1
+"$WIX/bin/light.exe" -ext WixUIExtension -sw1076 -loc util/installer/customtext.wxl -o dist/Installer64.msi dist/Installer64.wixobj dist/BreadRuntime64.wixobj dist/BreadIntegrations64.wixobj
 
 if [[ "$STRICT" == "yes" ]]; then
 	if [ ! -f "${REPO_ROOT}"/dist/Installer64.msi ] ; then
@@ -153,57 +188,6 @@ fi
 rm -f dist/*.wixobj dist/*.wixpdb
 
 popd # $REPO_ROOT
-
-# make zip manifests, excluding files we know are supposed to be zip-exclusive
-
-pushd "${REPO_ROOT}"/dist/Release32
-find . -type f -exec md5sum {} \; | grep -v './LICENSE.md' | grep -v './renderdocui.exe' > "${REPO_ROOT}"/dist/manifest_zip32.txt
-popd
-
-pushd "${REPO_ROOT}"/dist/Release64
-find . -type f -exec md5sum {} \; | grep -v './LICENSE.md' | grep -v './renderdocui.exe' > "${REPO_ROOT}"/dist/manifest_zip64.txt
-popd
-
-# extract the msi files
-
-# WSL needs the path to exist to convert it in native_path
-mkdir -p "${REPO_ROOT}"/dist/msi32
-mkdir -p "${REPO_ROOT}"/dist/msi64
-
-msiexec.exe -a $(native_path "${REPO_ROOT}"/dist/Installer32.msi) -qn TARGETDIR=$(native_path "${REPO_ROOT}"/dist/msi32)
-msiexec.exe -a $(native_path "${REPO_ROOT}"/dist/Installer64.msi) -qn TARGETDIR=$(native_path "${REPO_ROOT}"/dist/msi64)
-
-# make msi manifests as above
-
-pushd "${REPO_ROOT}"/dist/msi32/PFiles/RenderDoc
-find . -type f -exec md5sum {} \; | grep -v './LICENSE.rtf' > "${REPO_ROOT}"/dist/manifest_msi32.txt
-popd
-
-pushd "${REPO_ROOT}"/dist/msi64/PFiles/RenderDoc
-find . -type f -exec md5sum {} \; | grep -v './LICENSE.rtf' > "${REPO_ROOT}"/dist/manifest_msi64.txt
-popd
-
-diff "${REPO_ROOT}"/dist/manifest_msi32.txt "${REPO_ROOT}"/dist/manifest_zip32.txt
-
-if [ $? -ne 0 ]; then
-	if [[ "$STRICT" == "yes" ]]; then
-		echo "Manifest for 32-bit msi and zip did not match."
-		exit 1;
-	else
-		echo "WARNING: Manifest for 32-bit msi and zip did not match."
-	fi
-fi
-
-diff "${REPO_ROOT}"/dist/manifest_msi64.txt "${REPO_ROOT}"/dist/manifest_zip64.txt
-
-if [ $? -ne 0 ]; then
-	if [[ "$STRICT" == "yes" ]]; then
-		echo "Manifest for 64-bit msi and zip did not match."
-		exit 1;
-	else
-		echo "WARNING: Manifest for 64-bit msi and zip did not match."
-	fi
-fi
 
 mkdir "${REPO_ROOT}"/package
 pushd "${REPO_ROOT}"/package

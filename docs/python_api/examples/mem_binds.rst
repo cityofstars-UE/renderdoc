@@ -39,4 +39,3 @@ This example can be found under the name "Memory bindings" in the python scripti
     :download:`Download the example script <mem_binds.py>`.
 
 .. literalinclude:: mem_binds.py
-

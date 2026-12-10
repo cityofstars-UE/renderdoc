@@ -1484,9 +1484,9 @@ GLuint GLReplay::MakeShaderDebugSampleProg(const SamplingProgramConfig &config)
   }
 
   rdcstr vs =
-      GenerateGLSLShader(GetEmbeddedResource(glsl_shaderdebug_sample_vert), shaderType, glslVersion);
-  rdcstr ps = GenerateGLSLShader(GetEmbeddedResource(glsl_debug_sample_frag), shaderType,
-                                 glslVersion, defines + DebugData.texSampleDefines);
+      GenerateGLSLShader(GetEmbeddedResource(glsl_shaderdebug_sample_vert), shaderType, glslCSVer);
+  rdcstr ps = GenerateGLSLShader(GetEmbeddedResource(glsl_debug_sample_frag), shaderType, glslCSVer,
+                                 defines + DebugData.texSampleDefines);
   GLuint prog = CreateShaderProgram(vs, ps, "");
 
   if(config.op == SamplingProgramConfig::SampleDref || config.op == SamplingProgramConfig::GatherDref)
@@ -1494,14 +1494,8 @@ GLuint GLReplay::MakeShaderDebugSampleProg(const SamplingProgramConfig &config)
 
   dim = "tex" + dim;
 
-  GLuint prevProg = 0;
-  GL.glGetIntegerv(eGL_CURRENT_PROGRAM, (GLint *)&prevProg);
-
-  BindUBO(prog, "DebugSampleUBO", 0);
-  GL.glUseProgram(prog);
+  BindUBO(prog, "debugsample", 0);
   GL.glUniform1i(GL.glGetUniformLocation(prog, dim.c_str()), 0);
-
-  GL.glUseProgram(prevProg);
 
   return m_ShaderDebugSampleProg[hash] = prog;
 }
@@ -1586,6 +1580,7 @@ void GLReplay::FillWithDiscardPattern(DiscardType type, GLuint framebuffer, GLsi
                                       const GLenum *attachments, GLint x, GLint y, GLsizei width,
                                       GLsizei height)
 {
+  ResetCheckpointTextureLineage();
   RDCASSERT(type == DiscardType::InvalidateCall);
 
   WrappedOpenGL &drv = *m_pDriver;
@@ -1724,6 +1719,7 @@ void GLReplay::FillWithDiscardPattern(DiscardType type, ResourceId id, GLuint mi
                                       GLint yoffset, GLint zoffset, GLsizei width, GLsizei height,
                                       GLsizei depth)
 {
+  ResetCheckpointTextureLineage();
   RDCASSERT(type == DiscardType::InvalidateCall);
 
   WrappedOpenGL &drv = *m_pDriver;
@@ -2493,10 +2489,7 @@ uint32_t GLReplay::PickVertex(uint32_t eventId, int32_t width, int32_t height,
 
   drv.glUseProgram(DebugData.meshPickProgram);
 
-  float nearPlane = cfg.cam ? ((Camera *)cfg.cam)->GetNear() : 0.1f;
-  float farPlane = cfg.cam ? ((Camera *)cfg.cam)->GetFar() : 100000.0f;
-
-  Matrix4f projMat = Matrix4f::Perspective(90.0f, nearPlane, farPlane, float(width) / float(height));
+  Matrix4f projMat = Camera::MeshProjection(cfg.cam, float(width) / float(height));
 
   Matrix4f camMat = cfg.cam ? ((Camera *)cfg.cam)->GetMatrix() : Matrix4f::Identity();
   Matrix4f pickMVP = projMat.Mul(camMat);
@@ -2553,7 +2546,9 @@ uint32_t GLReplay::PickVertex(uint32_t eventId, int32_t width, int32_t height,
 
     // set up the NDC near/far pos
     Vec3f nearPosNDC = Vec3f(pickXCanonical, pickYCanonical, 0);
-    Vec3f farPosNDC = Vec3f(pickXCanonical, pickYCanonical, 1);
+    // A small preview near plane can round the depth at infinity to 1.
+    // A second interior sample gives the same ray without a zero homogeneous W.
+    Vec3f farPosNDC = Vec3f(pickXCanonical, pickYCanonical, 0.999f);
 
     if(cfg.position.unproject && cfg.ortho)
     {

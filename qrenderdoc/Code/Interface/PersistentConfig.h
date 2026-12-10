@@ -243,12 +243,22 @@ DECLARE_REFLECTION_STRUCT(BugReport);
 #define CONFIG_SETTINGS()                                                                          \
                                                                                                    \
   DOCUMENT(                                                                                        \
-      "The style to load for the UI. Possible values include 'Native', 'RDLight', 'RDDark'. "      \
-      "If empty, the closest of RDLight and RDDark will be chosen, based on the overall "          \
-      "light-on-dark or dark-on-light theme of the application native style."                      \
+      "The style to load for the UI. Possible values include 'Native', 'RDLight', 'RDDark', "      \
+      "'ultra'. "                                                                                  \
+      "If empty, the Black style ('ultra') will be chosen."                                        \
       ""                                                                                           \
       ":type: str");                                                                               \
-  CONFIG_SETTING_VAL(public, QString, rdcstr, UIStyle, "")                                         \
+  CONFIG_SETTING_VAL(public, QString, rdcstr, UIStyle, "ultra")                                    \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "The language to load for the UI. Supported stable values are 'zh_CN' for Simplified "       \
+      "Chinese, 'en' for source English, and 'system' to follow the operating-system language. "   \
+      "Changes take effect the next time qrenderdoc starts.\n"                                     \
+      "\n"                                                                                         \
+      "Defaults to 'system'."                                                                      \
+      ""                                                                                           \
+      ":type: str");                                                                               \
+  CONFIG_SETTING_VAL(public, QString, rdcstr, UILanguage, "system")                                \
                                                                                                    \
   DOCUMENT(                                                                                        \
       "The path to the last capture to be opened, which is useful as a default location for "      \
@@ -361,10 +371,14 @@ DECLARE_REFLECTION_STRUCT(BugReport);
   DOCUMENT(                                                                                        \
       "The near plane used in the mesh viewers display."                                           \
       "\n"                                                                                         \
-      "Defaults to ``0.1``."                                                                       \
+      "Defaults to ``0.0001``."                                                                    \
       ""                                                                                           \
       ":type: float");                                                                             \
-  CONFIG_SETTING_VAL(public, float, float, MeshViewer_CameraNear, 0.1f)                            \
+  CONFIG_SETTING_VAL(public, float, float, MeshViewer_CameraNear, 0.0001f)                         \
+  DOCUMENT("The field of view in degrees of the mesh preview camera.\n:type: int");                \
+  CONFIG_SETTING_VAL(public, int, int, MeshViewer_CameraFov, 90)                                   \
+  DOCUMENT("The mouse navigation preset for the mesh viewer.\n:type: int");                        \
+  CONFIG_SETTING_VAL(public, int, int, MeshViewer_CameraNavigation, 0)                             \
                                                                                                    \
   DOCUMENT(                                                                                        \
       "The far plane used in the mesh viewers display."                                            \
@@ -441,6 +455,22 @@ DECLARE_REFLECTION_STRUCT(BugReport);
       ""                                                                                           \
       ":type: bool");                                                                              \
   CONFIG_SETTING_VAL(public, bool, bool, AlwaysReplayLocally, false)                               \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "``True`` if the Monitor Script controls should be shown in the Capture Dialog.\n"           \
+      "\n"                                                                                         \
+      "Defaults to ``False``."                                                                     \
+      ""                                                                                           \
+      ":type: bool");                                                                              \
+  CONFIG_SETTING_VAL(public, bool, bool, CaptureDialog_ShowMonitorScript, false)                   \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "``True`` if the Custom Inject DLL controls should be shown in the Capture Dialog.\n"        \
+      "\n"                                                                                         \
+      "Defaults to ``False``."                                                                     \
+      ""                                                                                           \
+      ":type: bool");                                                                              \
+  CONFIG_SETTING_VAL(public, bool, bool, CaptureDialog_ShowCustomInjectDLL, false)                 \
                                                                                                    \
   DOCUMENT(                                                                                        \
       "The index of the local proxy API to use when using remote context replay. ``-1`` if the "   \
@@ -704,6 +734,16 @@ DECLARE_REFLECTION_STRUCT(BugReport);
       "\n"                                                                                         \
       ":type: List[ShaderProcessingTool]");                                                        \
   CONFIG_SETTING(public, QVariantList, rdcarray<ShaderProcessingTool>, ShaderProcessors)           \
+                                                                                                   \
+  DOCUMENT(                                                                                        \
+      "Optional executable path for the shader editor language server. An empty value searches "   \
+      "the RENDERDOC_SHADER_LANGUAGE_SERVER environment variable, shader-language-server, then "   \
+      "slangd. Local completion, navigation, and diagnostics remain available without it.\n"       \
+      "\n"                                                                                         \
+      "Defaults to an empty string.\n"                                                             \
+      ""                                                                                           \
+      ":type: str");                                                                               \
+  CONFIG_SETTING_VAL(public, QString, rdcstr, ShaderEditor_LanguageServer, "")                     \
                                                                                                    \
   DOCUMENT(                                                                                        \
       "``True`` if the user has selected to completely opt-out from and disable all analytics "    \

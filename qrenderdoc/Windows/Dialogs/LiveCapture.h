@@ -80,6 +80,11 @@ public:
   rdcarray<uint32_t> GetChildProcesses() override;
   ICaptureConnection *ConnectToChild(uint32_t pid) override;
 
+  void SetMonitorScriptPath(const QString &path);
+  void SendMonitorScript(const QString &scriptSource);
+  void SendMonitorControl(const QString &command);
+  QStringList GetMonitorLogCache();
+  const QString &hostname() { return m_Hostname; }
   void cleanItems();
   void fileSaved(QString from, QString to);
   int unsavedCaptureCount();
@@ -87,6 +92,10 @@ public:
 
 public slots:
   bool checkAllowClose();
+
+signals:
+  void monitorLogsReceived(QStringList logs);
+  void monitorStatusReceived(QString status);
 
 private slots:
   void on_captures_itemSelectionChanged();
@@ -229,5 +238,16 @@ private:
   QList<ChildProcess> m_Children;
   QMap<QString, APIStatus> m_APIs;
 
+  // API Monitor support
+  QString m_MonitorScriptPath;
+  QSemaphore m_SendMonitorScript;
+  QString m_PendingScriptSource;
+  QMutex m_PendingScriptLock;
+  QSemaphore m_SendMonitorControl;
+  QString m_PendingControlCmd;
+  QMutex m_PendingControlLock;
+  QMutex m_MonitorLogCacheLock;
+  QStringList m_MonitorLogCache;
+  static const int MAX_CACHED_LOGS = 10000;
   QList<ClosedCallback> m_CloseCallbacks;
 };

@@ -41,6 +41,8 @@ Q_DECLARE_METATYPE(EventTag);
 
 class PixelHistoryItemModel : public QAbstractItemModel
 {
+  Q_DECLARE_TR_FUNCTIONS(PixelHistoryItemModel)
+
 public:
   PixelHistoryItemModel(ICaptureContext &ctx, ResourceId tex, const TextureDisplay &display,
                         const QPalette &palette, QObject *parent)
@@ -284,13 +286,7 @@ public:
                 ret = tr("Unknown primitive\n");
 
               if(!mod.Passed())
-                ret += failureString(mod) + lit("\n");
-
-              if(mod.dualSourceColor.IsValid())
-              {
-                ret += tr("\nDual-source Color1:\n\n") +
-                       modString(mod.dualSourceColor, ModFlags(Mod_ForceAlpha | Mod_DualSource));
-              }
+                ret += failureString(mod);
 
               return ret;
             }
@@ -316,7 +312,7 @@ public:
             }
             if(mod.directShaderWrite)
               return tr("Tex Before\n\n") + modString(mod.preMod);
-            return tr("Shader Out\n\n") + modString(mod.shaderOut, Mod_ForceAlpha);
+            return tr("Shader Out\n\n") + modString(mod.shaderOut, true);
           }
         }
 
@@ -551,31 +547,16 @@ private:
                                   (int)(255.0f * b + 0.5f)));
   }
 
-  enum ModFlags
-  {
-    Mod_NoFlags = 0x0,
-    Mod_ForceAlpha = 0x1,
-    Mod_DualSource = 0x2,
-  };
-
-  QString modString(const ModificationValue &val, ModFlags flags = Mod_NoFlags) const
+  QString modString(const ModificationValue &val, bool forceShowAlpha = false) const
   {
     QString s;
-
-    const bool forceShowAlpha = (flags & Mod_ForceAlpha);
-    const bool dualSource = (flags & Mod_DualSource);
 
     if(!val.IsValid())
       return tr("Unavailable");
 
     int numComps = (int)(m_Tex->format.compCount);
 
-    const QString colourLetterPrefix[] = {
-        dualSource ? lit("R1: ") : lit("R: "),
-        dualSource ? lit("G1: ") : lit("G: "),
-        dualSource ? lit("B1: ") : lit("B: "),
-        dualSource ? lit("A1: ") : lit("A: "),
-    };
+    static const QString colourLetterPrefix[] = {lit("R: "), lit("G: "), lit("B: "), lit("A: ")};
 
     if(!m_IsDepth)
     {
@@ -610,9 +591,6 @@ private:
         }
       }
     }
-
-    if(dualSource)
-      return s;
 
     if(val.depth >= 0.0f)
       s += lit("\nD: ") + Formatter::Format(val.depth);
@@ -822,6 +800,11 @@ void PixelHistoryView::startDebug(EventTag tag)
     return;
   }
 
+  // A nested progress event loop can replace the published pipeline before debugging finishes.
+  const ShaderReflection shaderSnapshot(*shaderDetails);
+  shaderDetails = &shaderSnapshot;
+  const ResourceId pipeline = m_Ctx.CurPipelineState().GetGraphicsPipelineObject();
+
   bool done = false;
   ShaderDebugTrace *trace = NULL;
 
@@ -856,8 +839,6 @@ void PixelHistoryView::startDebug(EventTag tag)
     RDDialog::critical(this, tr("Debug Error"), tr("Error debugging pixel."));
     return;
   }
-
-  ResourceId pipeline = m_Ctx.CurPipelineState().GetGraphicsPipelineObject();
 
   // viewer takes ownership of the trace
   IShaderViewer *s = m_Ctx.DebugShader(shaderDetails, pipeline, trace, debugContext);

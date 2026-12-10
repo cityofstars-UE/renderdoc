@@ -354,27 +354,6 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
       patched.allocationSize = AlignUp(patched.allocationSize, VkDeviceSize(64 * 1024));
     }
 
-    // Some Qualcomm drivers ignore the opaque capture address when the allocation flags structure
-    // does not precede it in the pNext chain, returning an unrelated address instead. Chain order
-    // is not supposed to matter, so this is a driver bug. Move the existing flags node to the
-    // head of the chain; the captured address, flags, and all other chain nodes are left intact.
-    if(GetDriverInfo().QualcommBrokenOpaqueCaptureAddress())
-    {
-      VkMemoryAllocateFlagsInfo *memFlags = (VkMemoryAllocateFlagsInfo *)FindNextStruct(
-          &patched, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
-      const VkMemoryOpaqueCaptureAddressAllocateInfo *opaque =
-          (const VkMemoryOpaqueCaptureAddressAllocateInfo *)FindNextStruct(
-              &patched, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
-
-      if(memFlags && opaque && opaque->opaqueCaptureAddress && patched.pNext != memFlags)
-      {
-        RemoveNextStruct(&patched, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
-        memFlags->pNext = patched.pNext;
-        patched.pNext = memFlags;
-        RDCDEBUG("Re-ordered memory allocation chain for Qualcomm: flags before opaque address");
-      }
-    }
-
     VkResult ret = ObjDisp(device)->AllocateMemory(Unwrap(device), &patched, NULL, &mem);
 
     if(ret != VK_SUCCESS)
@@ -1093,6 +1072,8 @@ template <typename SerialiserType>
 bool WrappedVulkan::SerialiseUnmap(SerialiserType &ser, VkDeviceMemory memory, uint64_t MapOffset,
                                    uint64_t MapSize, byte *MapData)
 {
+  if(ReplayCachedHostWrite(ser, memory, MapOffset, MapSize))
+    return true;
   bool directStream = true;
 
   if(IsReplayingAndReading() && memory != VK_NULL_HANDLE)
@@ -1106,7 +1087,8 @@ bool WrappedVulkan::SerialiseUnmap(SerialiserType &ser, VkDeviceMemory memory, u
     }
 
     if(IsLoading(m_State))
-      AddEventResourceUsage(GetResID(memory), ResourceUsage::CPUWrite);
+      m_LoadingEventNode.resourceUsage.push_back(
+          make_rdcpair(GetResID(memory), ResourceUsage::CPUWrite));
 
     const Intervals<VulkanCreationInfo::Memory::MemoryBinding> &bindings =
         m_CreationInfo.m_Memory[GetResID(memory)].bindings;
@@ -1141,6 +1123,8 @@ bool WrappedVulkan::SerialiseUnmap(SerialiserType &ser, VkDeviceMemory memory, u
   {
     // not using SERIALISE_ELEMENT_ARRAY so we can deliberately avoid allocation - we serialise
     // directly into upload memory
+    if(IsReplayingAndReading() && memory != VK_NULL_HANDLE)
+      WaitForInitialRestoreHostWrite(memory, MapOffset, MapSize);
     ser.Serialise("MapData"_lit, MapData, MapSize, SerialiserFlags::NoFlags).Important();
   }
   else
@@ -1171,14 +1155,18 @@ bool WrappedVulkan::SerialiseUnmap(SerialiserType &ser, VkDeviceMemory memory, u
 
         // similarly, only copy up to the end of the region or the end ofthe map whichever is
         // *sooner*.
-        size_t size = size_t(RDCMIN(it->finish(), finish) - offs);
+        size_t size = size_t(RDCMIN(it->finish(), finish) - (MapOffset + offs));
 
+        WaitForInitialRestoreHostWrite(memory, MapOffset + offs, size);
         memcpy(MapData + offs, m_MaskedMapData.data() + offs, size);
       }
 
       it++;
     }
   }
+
+  if(IsReplayingAndReading() && memory != VK_NULL_HANDLE && MapData)
+    ApplyReplayBufferMemoryPatches(memory, MapOffset, MapData, MapSize);
 
   return true;
 }
@@ -1462,7 +1450,8 @@ bool WrappedVulkan::Serialise_vkFlushMappedMemoryRanges(SerialiserType &ser, VkD
   if(IsReplayingAndReading() && MemRange.memory != VK_NULL_HANDLE && MemRange.size > 0)
   {
     if(IsLoading(m_State))
-      AddEventResourceUsage(GetResID(MemRange.memory), ResourceUsage::CPUWrite);
+      m_LoadingEventNode.resourceUsage.push_back(
+          make_rdcpair(GetResID(MemRange.memory), ResourceUsage::CPUWrite));
 
     VkResult ret =
         ObjDisp(device)->MapMemory(Unwrap(device), Unwrap(MemRange.memory), MemRange.offset,
@@ -1518,10 +1507,20 @@ bool WrappedVulkan::Serialise_vkFlushMappedMemoryRanges(SerialiserType &ser, VkD
     }
   }
 
+  if(ReplayCachedHostWrite(ser, MemRange.memory, MemRange.offset, memRangeSize))
+  {
+    if(MappedData)
+      ObjDisp(device)->UnmapMemory(Unwrap(device), Unwrap(MemRange.memory));
+    SERIALISE_CHECK_READ_ERRORS();
+    return true;
+  }
+
   if(directStream)
   {
     // not using SERIALISE_ELEMENT_ARRAY so we can deliberately avoid allocation - we serialise
     // directly into upload memory
+    if(IsReplayingAndReading() && MemRange.memory != VK_NULL_HANDLE)
+      WaitForInitialRestoreHostWrite(MemRange.memory, MemRange.offset, memRangeSize);
     ser.Serialise("MapData"_lit, MappedData, memRangeSize, SerialiserFlags::NoFlags).Important();
   }
   else
@@ -1557,6 +1556,7 @@ bool WrappedVulkan::Serialise_vkFlushMappedMemoryRanges(SerialiserType &ser, VkD
         size_t offs = size_t(start - mappedRegionStart);
         size_t size = size_t(finish - start);
 
+        WaitForInitialRestoreHostWrite(MemRange.memory, start, size);
         memcpy(MappedData + offs, m_MaskedMapData.data() + offs, size);
       }
 
@@ -1566,6 +1566,7 @@ bool WrappedVulkan::Serialise_vkFlushMappedMemoryRanges(SerialiserType &ser, VkD
 
   if(IsReplayingAndReading() && MappedData && MemRange.memory != VK_NULL_HANDLE && MemRange.size > 0)
   {
+    ApplyReplayBufferMemoryPatches(MemRange.memory, MemRange.offset, MappedData, memRangeSize);
     const VulkanCreationInfo::Memory &memInfo = m_CreationInfo.m_Memory[GetResID(MemRange.memory)];
     if((m_PhysicalDeviceData.memProps.memoryTypes[memInfo.memoryTypeIndex].propertyFlags &
         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
@@ -1741,6 +1742,10 @@ bool WrappedVulkan::Serialise_vkBindBufferMemory(SerialiserType &ser, VkDevice d
       return false;
 
     ObjDisp(device)->BindBufferMemory(Unwrap(device), Unwrap(buffer), Unwrap(memory), memoryOffset);
+
+    bufInfo.replayMemory = memId;
+    bufInfo.replayMemoryOffset = memoryOffset;
+    bufInfo.replayMemorySize = mrq.size;
 
     GetResourceDesc(memId).derivedResources.push_back(resId);
     GetResourceDesc(resId).parentResources.push_back(memId);
@@ -2108,6 +2113,8 @@ bool WrappedVulkan::Serialise_vkCreateBuffer(SerialiserType &ser, VkDevice devic
 
       m_CreationInfo.m_Buffer[live].Init(GetResourceManager(), m_CreationInfo, &CreateInfo,
                                          memoryRequirements);
+      m_CreationInfo.m_Buffer[live].replayPatchProtected =
+          (CreateInfo.flags & VK_BUFFER_CREATE_PROTECTED_BIT) != 0;
 
       if(patchedusage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT)
       {
@@ -3545,6 +3552,10 @@ bool WrappedVulkan::Serialise_vkBindBufferMemory2(SerialiserType &ser, VkDevice 
 
       VulkanCreationInfo::Buffer &bufInfo = m_CreationInfo.m_Buffer[GetResID(bindInfo.buffer)];
 
+      bufInfo.replayMemory = memId;
+      bufInfo.replayMemoryOffset = bindInfo.memoryOffset;
+      bufInfo.replayMemorySize = mrqs[i].size;
+
       GetResourceDesc(memId).derivedResources.push_back(resId);
       GetResourceDesc(resId).parentResources.push_back(memId);
 
@@ -4115,6 +4126,8 @@ VkResult WrappedVulkan::vkCreateAccelerationStructureKHR(
       // store the base resource
       record->baseResource = bufferRecord->GetResourceID();
       record->baseResourceMem = bufferRecord->baseResource;
+      record->dedicated = bufferRecord->dedicated;
+      record->storable = bufferRecord->storable;
       record->memOffset = bufferRecord->memOffset + pCreateInfo->offset;
       record->memSize = pCreateInfo->size;
 
@@ -4152,169 +4165,6 @@ VkResult WrappedVulkan::vkCreateAccelerationStructureKHR(
     else
     {
       m_CreationInfo.m_AccelerationStructure[id].Init(GetResourceManager(), m_CreationInfo,
-                                                      pCreateInfo);
-    }
-  }
-
-  return ret;
-}
-
-template <typename SerialiserType>
-bool WrappedVulkan::Serialise_vkCreateAccelerationStructure2KHR(
-    SerialiserType &ser, VkDevice device, const VkAccelerationStructureCreateInfo2KHR *pCreateInfo,
-    const VkAllocationCallbacks *pAllocator, VkAccelerationStructureKHR *pAccelerationStructure)
-{
-  SERIALISE_ELEMENT(device);
-  SERIALISE_ELEMENT_LOCAL(CreateInfo, *pCreateInfo).Hidden();
-  SERIALISE_ELEMENT_OPT(pAllocator).Hidden();
-  SERIALISE_ELEMENT_LOCAL(AccelerationStructure, GetResID(*pAccelerationStructure))
-      .TypedAs("VkAccelerationStructureKHR"_lit);
-
-  SERIALISE_CHECK_READ_ERRORS();
-
-  if(IsReplayingAndReading())
-  {
-    VkAccelerationStructureCreateInfo2KHR unwrappedInfo = CreateInfo;
-
-    if(m_DescriptorBuffers)
-      unwrappedInfo.createFlags |=
-          VK_ACCELERATION_STRUCTURE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
-
-    VkAccelerationStructureKHR acc = VK_NULL_HANDLE;
-    VkResult ret =
-        ObjDisp(device)->CreateAccelerationStructure2KHR(Unwrap(device), &unwrappedInfo, NULL, &acc);
-
-    if(ret != VK_SUCCESS)
-    {
-      SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
-                       "Error creating acceleration structure, VkResult: %s", ToStr(ret).c_str());
-      return false;
-    }
-    else
-    {
-      ResourceId live;
-
-      GetResourceManager()->OverrideWrapper(ToTypedHandle(acc));
-
-      {
-        live = GetResourceManager()->WrapResource(AccelerationStructure, Unwrap(device), acc);
-
-        m_CreationInfo.m_AccelerationStructure[live].Init(GetResourceManager(), this,
-                                                          m_CreationInfo, &CreateInfo);
-
-        m_ASLookupByAddr[CreateInfo.addressRange.address] = live;
-      }
-    }
-
-    AddResource(AccelerationStructure, ResourceType::AccelerationStructure, "AccelerationStructure");
-    DerivedResource(device, AccelerationStructure);
-  }
-
-  return true;
-}
-
-VkResult WrappedVulkan::vkCreateAccelerationStructure2KHR(
-    VkDevice device, const VkAccelerationStructureCreateInfo2KHR *pCreateInfo,
-    const VkAllocationCallbacks *pAllocator, VkAccelerationStructureKHR *pAccelerationStructure)
-{
-  VkAccelerationStructureCreateInfo2KHR unwrappedInfo = *pCreateInfo;
-
-  // Ensure we force on capture replay bit. We ensured the physical device can support this feature
-  // before whitelisting the extension.
-  if(IsCaptureMode(m_State))
-    unwrappedInfo.createFlags |=
-        VK_ACCELERATION_STRUCTURE_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT_KHR;
-
-  if(m_DescriptorBuffers)
-    unwrappedInfo.createFlags |=
-        VK_ACCELERATION_STRUCTURE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
-
-  VkResult ret;
-  SERIALISE_TIME_CALL(ret = ObjDisp(device)->CreateAccelerationStructure2KHR(
-                          Unwrap(device), &unwrappedInfo, NULL, pAccelerationStructure));
-
-  if(ret == VK_SUCCESS)
-  {
-    ResourceId id =
-        GetResourceManager()->WrapResource(ResourceId(), Unwrap(device), *pAccelerationStructure);
-
-    if(IsCaptureMode(m_State))
-    {
-      // We're capturing, so get the device address of the created AS
-      VkAccelerationStructureCreateInfo2KHR serialisedCreateInfo = *pCreateInfo;
-      serialisedCreateInfo.createFlags |=
-          VK_ACCELERATION_STRUCTURE_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT_KHR;
-
-      OpaqueDataForSerialising opaqueData;
-
-      if(DescriptorBuffers())
-      {
-        opaqueData.fill(device, *pAccelerationStructure, m_DescriptorBufferProperties);
-        opaqueData.addForSerialising((VkBaseInStructure *)&serialisedCreateInfo);
-      }
-
-      Chunk *chunk = NULL;
-
-      {
-        CACHE_THREAD_SERIALISER();
-
-        SCOPED_SERIALISE_CHUNK(VulkanChunk::vkCreateAccelerationStructure2KHR);
-        Serialise_vkCreateAccelerationStructure2KHR(ser, device, &serialisedCreateInfo, NULL,
-                                                    pAccelerationStructure);
-
-        chunk = scope.Get();
-      }
-
-      ResourceId bufferId;
-      uint64_t offs;
-      GetResIDFromAddr(pCreateInfo->addressRange.address, bufferId, offs);
-      VkResourceRecord *bufferRecord = GetResourceManager()->GetResourceRecord(bufferId);
-
-      VkResourceRecord *record = GetResourceManager()->AddResourceRecord(*pAccelerationStructure);
-      record->AddChunk(chunk);
-
-      record->accelerationStructureInfo = new VkAccelerationStructureInfo();
-      record->accelerationStructureInfo->address = pCreateInfo->addressRange.address;
-
-      // store the base resource
-      record->baseResourceMem = bufferRecord->baseResource;
-      record->memOffset = bufferRecord->memOffset + offs;
-      record->memSize = pCreateInfo->addressRange.size;
-
-      GetResourceManager()->MarkDirtyResource(id);
-      if(pCreateInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR ||
-         pCreateInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR || DescriptorBuffers())
-      {
-        // We force reference BLASs as it is not feasible to track at the API level which TLASs
-        // reference them.  We force ref generics too as they could bottom or top level so we
-        // conservatively assume they are bottom
-        // when descriptor buffers are enabled, we must force reference all ASs
-        AddForcedReference(record);
-
-        // in case we're currently capturing, immediately consider the AS as referenced
-        GetResourceManager()->MarkResourceFrameReferenced(record->GetResourceID(), eFrameRef_Read);
-      }
-
-      if(m_DescriptorBuffers)
-      {
-        {
-          SCOPED_LOCK(m_ASLookupByAddrLock);
-          m_ASLookupByAddr[pCreateInfo->addressRange.address] = id;
-        }
-
-        VkDescriptorGetInfoEXT getDesc = {
-            VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-        };
-        byte dummy[256];
-        getDesc.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-        getDesc.data.accelerationStructure = pCreateInfo->addressRange.address;
-        vkGetDescriptorEXT(device, &getDesc,
-                           m_DescriptorBufferProperties.accelerationStructureDescriptorSize, dummy);
-      }
-    }
-    else
-    {
-      m_CreationInfo.m_AccelerationStructure[id].Init(GetResourceManager(), this, m_CreationInfo,
                                                       pCreateInfo);
     }
   }
@@ -4369,8 +4219,3 @@ INSTANTIATE_FUNCTION_SERIALISED(VkResult, vkCreateAccelerationStructureKHR, VkDe
 
 INSTANTIATE_FUNCTION_SERIALISED(void, vkUnmapMemory2, VkDevice device,
                                 const VkMemoryUnmapInfo *pMemoryUnmapInfo);
-
-INSTANTIATE_FUNCTION_SERIALISED(VkResult, vkCreateAccelerationStructure2KHR, VkDevice device,
-                                const VkAccelerationStructureCreateInfo2KHR *pCreateInfo,
-                                const VkAllocationCallbacks *pAllocator,
-                                VkAccelerationStructureKHR *pAccelerationStructure);

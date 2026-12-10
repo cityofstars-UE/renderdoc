@@ -141,7 +141,7 @@
 enum
 {
   RenderDoc_FirstTargetControlPort = 38920,
-  RenderDoc_LastTargetControlPort = RenderDoc_FirstTargetControlPort + 7,
+  RenderDoc_LastTargetControlPort = RenderDoc_FirstTargetControlPort + 19,
   RenderDoc_RemoteServerPort = 39920,
 
   RenderDoc_ForwardPortBase = 38950,
@@ -150,13 +150,13 @@ enum
   RenderDoc_ForwardPortStride = 10,
 };
 
-#define RENDERDOC_VULKAN_LAYER_NAME "VK_LAYER_RENDERDOC_Capture"
-#define RENDERDOC_VULKAN_LAYER_VAR "ENABLE_VULKAN_RENDERDOC_CAPTURE"
+#define RENDERDOC_VULKAN_LAYER_NAME "VK_LAYER_TINECMATOOL_Capture"
+#define RENDERDOC_VULKAN_LAYER_VAR "ENABLE_VULKAN_TINECMATOOL_CAPTURE"
 
-#define RENDERDOC_ANDROID_LIBRARY "libVkLayer_GLES_RenderDoc.so"
+#define RENDERDOC_ANDROID_LIBRARY "libVkLayer_GLES_TinecmaTool.so"
 
 // This MUST match the package name in the build process that generates per-architecture packages
-#define RENDERDOC_ANDROID_PACKAGE_BASE "org.renderdoc.renderdoccmd"
+#define RENDERDOC_ANDROID_PACKAGE_BASE "org.tinecmatool.tinecmatoolcmd"
 
 /////////////////////////////////////////////////
 // Debugging features configuration
@@ -221,4 +221,14 @@ enum
 // otherwise, enable them in development builds
 #define ENABLE_UNIT_TESTS RDOC_DEVEL
 
+#endif
+
+/////////////////////////////////////////////////
+// API Monitor configuration
+// Enable the scriptable real-time API monitoring feature.
+// Requires python36.dll to be present at runtime (dynamically loaded).
+#if ENABLED(RDOC_WIN32)
+#define RENDERDOC_ENABLE_API_MONITOR 1
+#else
+#define RENDERDOC_ENABLE_API_MONITOR 0
 #endif

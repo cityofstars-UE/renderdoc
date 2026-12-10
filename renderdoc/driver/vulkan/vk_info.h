@@ -166,6 +166,8 @@ struct DescUpdateTemplateApplication
   rdcarray<VkWriteDescriptorSet> writes;
 };
 
+DECLARE_DESERIALISE_TYPE(DescUpdateTemplateApplication);
+
 struct DescUpdateTemplate
 {
   void Init(VulkanResourceManager *resourceMan, VulkanCreationInfo &info,
@@ -232,11 +234,12 @@ struct VulkanCreationInfo
     rdcarray<SpecConstant> specConstantData;
 
     void Init(VulkanResourceManager *resourceMan, const VulkanCreationInfo &info, ResourceId id,
-              const rdcstr &entry, VkShaderStageFlagBits stage,
+              const rdcspv::Reflector &spv, const rdcstr &entry, VkShaderStageFlagBits stage,
               const rdcarray<SpecConstant> &specInfo);
 
     void PopulateDisassembly(const rdcspv::Reflector &spirv);
-    void Reload(VulkanResourceManager *resourceMan, const VulkanCreationInfo &info, ResourceId id);
+    void Reload(VulkanResourceManager *resourceMan, const VulkanCreationInfo &info, ResourceId id,
+                const rdcspv::Reflector &spv);
   };
 
   struct ShaderEntry
@@ -447,7 +450,6 @@ struct VulkanCreationInfo
     struct CBAttachment
     {
       bool blendEnable;
-      bool writeEnable;
 
       struct BlendOp
       {
@@ -459,6 +461,10 @@ struct VulkanCreationInfo
       uint8_t channelWriteMask;
     };
     rdcarray<CBAttachment> attachments;
+
+    // Keep the enable separate from the channel mask: either can be dynamic.
+    // Empty means that VkPipelineColorWriteCreateInfoEXT was not supplied.
+    rdcarray<VkBool32> colorWriteEnables;
 
     // VkPipelineDynamicStateCreateInfo
     bool dynamicStates[VkDynamicCount];
@@ -653,6 +659,14 @@ struct VulkanCreationInfo
     uint64_t size;
     uint64_t gpuAddress;
     bool external;
+    bool sparse = false;
+
+    // Replay binding evidence for persistent byte-range edits. Do not infer aliases from usage:
+    // two views of the same allocation may never be accessed by the original shader.
+    ResourceId replayMemory;
+    uint64_t replayMemoryOffset = 0;
+    uint64_t replayMemorySize = 0;
+    bool replayPatchProtected = false;
 
     VkMemoryRequirements mrq;
 
@@ -688,6 +702,7 @@ struct VulkanCreationInfo
 
     bool linear;
     bool external;
+    bool sparse = false;
     bool cube;
     TextureCategory creationFlags;
 
@@ -808,13 +823,10 @@ struct VulkanCreationInfo
     }
 
     rdcspv::Reflector spirv;
+    // Only set when separate debug spirv is found
+    rdcarray<uint32_t> initialSpirv;
 
     rdcstr unstrippedPath;
-
-    // indicate if we've ever found a debug blob, so that if we fail to on a second retry we don't
-    // overwrite the loading log from the successful load with anything but a successful load
-    bool debugBlobEverFound = false;
-
     rdcstr debugInfoLoadingLog;
 
     std::map<ShaderModuleReflectionKey, ShaderModuleReflection> m_Reflections;
@@ -855,14 +867,11 @@ struct VulkanCreationInfo
   {
     void Init(VulkanResourceManager *resourceMan, VulkanCreationInfo &info,
               const VkAccelerationStructureCreateInfoKHR *pCreateInfo);
-    void Init(VulkanResourceManager *resourceMan, WrappedVulkan *vk, VulkanCreationInfo &info,
-              const VkAccelerationStructureCreateInfo2KHR *pCreateInfo);
 
     ResourceId buffer;
     uint64_t offset;
     uint64_t size;
     VkAccelerationStructureTypeKHR type;
-    VkDeviceAddress address;
   };
   std::unordered_map<ResourceId, AccelerationStructure> m_AccelerationStructure;
 

@@ -24,10 +24,14 @@
 
 #pragma once
 
+#include <memory>
+
 #include "common/formatting.h"
 #include "common/timing.h"
 #include "core/gpu_address_range_tracker.h"
 #include "core/rdcbytetrie.h"
+#include "replay/replay_driver.h"
+#include "replay/replay_resource_versions.h"
 #include "serialise/serialiser.h"
 #include "vk_acceleration_structure.h"
 #include "vk_common.h"
@@ -130,14 +134,40 @@ struct VkIndirectPatchData
   ResourceId commandBuffer;
 };
 
+// Optional replay evidence must be bounded while it is produced, before action-tree copies or
+// final access-index construction. Charges are monotonic for this capture, including discarded
+// recordings: exhaustion permanently disables this proof rather than retrying at every draw.
+struct VulkanReplayBindingEvidenceBudget
+{
+  uint64_t storageBytes = 0, submittedWork = 0;
+  bool complete = true;
+
+  bool ReserveStorage(uint64_t count, uint64_t stride, uint64_t limit = 64ULL * 1024 * 1024)
+  {
+    return Reserve(storageBytes, count, stride, limit);
+  }
+  bool ReserveSubmittedWork(uint64_t count, uint64_t limit = 1000000)
+  {
+    return Reserve(submittedWork, count, 1, limit);
+  }
+
+private:
+  bool Reserve(uint64_t &used, uint64_t count, uint64_t stride, uint64_t limit)
+  {
+    if(!complete || used > limit || (stride && count > (limit - used) / stride))
+    {
+      complete = false;
+      return false;
+    }
+    used += count * stride;
+    return true;
+  }
+};
+
 struct VulkanEventNode
 {
   VulkanEventNode() = default;
   ~VulkanEventNode() = default;
-  void AddResourceUsage(ResourceId id, ResourceUsage usage)
-  {
-    resourceUsage.push_back(make_rdcpair(id, usage));
-  }
 
   // eventId is not used
   APIEvent event;
@@ -147,6 +177,28 @@ struct VulkanEventNode
   VkIndirectPatchData indirectPatch;
 
   rdcarray<rdcpair<ResourceId, ResourceUsage>> resourceUsage;
+
+  // Potential UBO inputs include every bound descriptor element, independent of reflection.
+  // EIDs are assigned only when this command-buffer recording is inserted into a submission.
+  // Immutable IDs and dynamic offsets only. Descriptor contents are still resolved separately
+  // for every real submission. Repeated/secondary/indirect tree copies share these snapshots.
+  typedef rdcarray<VulkanStatePipeline::DescriptorAndOffsets> ReplayDescriptorSnapshot;
+  std::shared_ptr<const ReplayDescriptorSnapshot> replayPatchDescriptorSets;
+  // All framebuffer attachments, including resolves/input attachments. This is a conservative
+  // physical write envelope, recorded before submission assigns the absolute execution EID.
+  std::shared_ptr<const rdcarray<ResourceId>> replayCheckpointAttachments;
+
+  const ReplayDescriptorSnapshot &ReplayPatchDescriptorSets() const
+  {
+    static const ReplayDescriptorSnapshot empty;
+    return replayPatchDescriptorSets ? *replayPatchDescriptorSets : empty;
+  }
+  const rdcarray<ResourceId> &ReplayCheckpointAttachments() const
+  {
+    static const rdcarray<ResourceId> empty;
+    return replayCheckpointAttachments ? *replayCheckpointAttachments : empty;
+  }
+
 
   struct DeferredResourceUsage
   {
@@ -320,6 +372,9 @@ private:
 
   bool m_MarkedActive = false;
   uint32_t m_SubmitCounter = 0;
+  // Set atomically after at least one successful, non-empty queue submission during capture. This
+  // is independent of m_SubmitCounter, which is only a best-effort progress estimate.
+  int32_t m_BridgeSubmitSeen = 0;
 
   uint64_t threadSerialiserTLSSlot;
 
@@ -566,6 +621,10 @@ private:
 
   // the instance corresponding to this WrappedVulkan
   VkInstance m_Instance;
+  // Only application instances with an initialised logical device participate in emulator
+  // multi-instance capture bridging. RenderDoc's internal Android instance must stay excluded.
+  bool m_VulkanBridgeEligible = false;
+  bool m_VulkanBridgeRegistered = false;
   // the instance's dbg msg callback handle
   VkDebugReportCallbackEXT m_DbgReportCallback;
   VkDebugUtilsMessengerEXT m_DbgUtilsCallback;
@@ -959,7 +1018,6 @@ private:
   ResourceId GetPartialCommandBuffer();
 
   void UpdateRenderStateForSecondaries(BakedCmdBufferInfo &ancestorCB, BakedCmdBufferInfo &currentCB);
-  void ResetRenderStateForParent(BakedCmdBufferInfo &ancestorCB);
 
   // this info is stored in the record on capture, but we
   // need it on replay too
@@ -1055,6 +1113,106 @@ private:
   std::map<ResourceId, LockingImageState> m_ImageStates;
   Threading::CriticalSection m_ImageStatesLock;
 
+  // Immutable capture upload sources, never rendered intermediate results. Raw Vulkan objects
+  // belong to this replay device and are retired after its shutdown barrier.
+  struct InitialUploadCache
+  {
+    struct Entry
+    {
+      VkBuffer source = VK_NULL_HANDLE;
+      VkDeviceSize offset = 0;
+      VkDeviceSize size = 0;
+      VkImage image = VK_NULL_HANDLE;
+      VkDeviceMemory allocation = VK_NULL_HANDLE;
+      rdcarray<VkBufferImageCopy> uploadRegions;
+      rdcarray<VkImageCopy> imageRegions;
+    };
+    bool initialized = false;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize capacity = 0, used = 0, available = 0;
+    std::map<ResourceId, Entry> entries;
+    std::set<ResourceId> rejected;
+  } m_InitialUploadCache;
+  VkBuffer InitialUploadSource(ResourceId id, const VkInitialContents &initial, VkCommandBuffer cmd,
+                               uint64_t restoreBytes, VkDeviceSize &sourceOffset);
+  void ReleaseInitialUploadCache();
+  bool RestoreInitialImage(ResourceId id, const VkInitialContents &initial, VkCommandBuffer cmd,
+                           VkImage destination, const rdcarray<VkBufferImageCopy> &regions,
+                           uint64_t restoreBytes);
+  bool m_InitialRestoreInFlight = false;
+  bool m_CapturedReplayWorkSubmitted = false;
+  bool m_AllowPreparedReplay = false;
+  bool m_PartialReplayInFlight = false;
+  bool m_PreparedWritesSafeForPartial = false;
+  uint32_t m_ActivePreparedModes = 0;
+  static uint32_t PreparedReplayModes();
+  uint32_t m_PreparedReplayEndEvent = 0;
+  struct FixedHostWriteProof
+  {
+    ResourceId memory;
+    uint64_t offset = 0, size = 0;
+    uint32_t eventId = 0;
+  };
+  std::map<uint64_t, FixedHostWriteProof> m_FixedHostWriteProofs;
+  void RecordFixedHostWriteProof(ReadSerialiser &ser, VkDeviceMemory memory, uint64_t offset,
+                                 uint64_t size);
+  void SkipOverwrittenInitialMemory(ResourceId memory, uint64_t limit,
+                                    Intervals<InitReqType> &requirements);
+  void DrainPreparedReplayBeforeMutation();
+  std::set<VkQueue> m_ReplayCapturedQueues;
+  std::map<ResourceId, Intervals<bool>> m_InitialRestoreHostRanges;
+  std::map<ResourceId, Intervals<bool>> m_InitialRestoreImageHostRanges;
+  VkFence m_InitialRestoreHostFence = VK_NULL_HANDLE;
+  bool m_InitialRestoreHostPrefixSubmitted = false;
+  void SubmitInitialRestoreHostPrefix();
+  bool CanDeferInitialRestore() const;
+  void WaitForCapturedFence(VkDevice device);
+  void WaitForInitialRestoreHostWrite(VkDeviceMemory memory, uint64_t offset, uint64_t size);
+  VkQueryPool m_RestoreTimingQueries = VK_NULL_HANDLE;
+  bool m_RestoreTimingPending = false;
+  void BeginRestoreGPUTiming();
+  void EndRestoreGPUTiming(VkCommandBuffer cmd);
+  void CollectRestoreGPUTiming();
+
+  // Immutable captured host updates; indexed by stream position, never by selected EID.
+  struct ReplayHostWrite
+  {
+    ResourceId memory;
+    uint64_t offset = 0, size = 0, streamBytes = 0, allocationBytes = 0;
+    VkBuffer upload = VK_NULL_HANDLE;
+    VkDeviceMemory allocation = VK_NULL_HANDLE;
+    rdcarray<VkBufferCopy> regions;
+  };
+  std::map<uint64_t, ReplayHostWrite> m_ReplayHostWrites;
+  uint64_t m_ReplayHostWriteBytes = 0;
+  bool ReplayCachedHostWrite(ReadSerialiser &ser, VkDeviceMemory memory, uint64_t offset,
+                             uint64_t size);
+  bool ReplayCachedHostWrite(WriteSerialiser &, VkDeviceMemory, uint64_t, uint64_t)
+  {
+    return false;
+  }
+  void ReleaseReplayHostWrites();
+
+  struct DecodedDescriptorWrites
+  {
+    VkDevice device = VK_NULL_HANDLE;
+    uint64_t bodyOffset = 0, streamBytes = 0;
+    DescUpdateTemplateApplication application;
+    ~DecodedDescriptorWrites() { Deserialise(application); }
+  };
+  std::map<uint64_t, std::unique_ptr<DecodedDescriptorWrites>> m_DecodedDescriptorWrites;
+  uint64_t m_DecodedDescriptorBytes = 0;
+  bool ReplayDecodedDescriptorWrites(ReadSerialiser &ser);
+  bool ReplayDecodedDescriptorWrites(WriteSerialiser &) { return false; }
+  void CacheDecodedDescriptorWrites(ReadSerialiser &ser, VkDevice device, uint64_t bodyOffset,
+                                    DescUpdateTemplateApplication &application);
+  void CacheDecodedDescriptorWrites(WriteSerialiser &, VkDevice, uint64_t,
+                                    DescUpdateTemplateApplication &)
+  {
+  }
+  void ClearDecodedDescriptorWrites();
+
   // find swapchain for an image
   std::map<RENDERDOC_WindowHandle, VkSwapchainKHR> m_SwapLookup;
   Threading::CriticalSection m_SwapLookupLock;
@@ -1065,6 +1223,160 @@ private:
   std::map<ResourceId, DescriptorSetInfo> m_DescriptorSetState;
   // data for a baked command buffer - its actions and events, ready to submit
   std::map<ResourceId, BakedCmdBufferInfo> m_BakedCmdBufferInfo;
+  struct ReplayPatchUpload
+  {
+    ReplayBufferPatch patch;
+    GPUBuffer upload;
+  };
+  rdcarray<ReplayPatchUpload *> m_ReplayBufferPatches;
+  rdcarray<ReplayBufferPatch> m_ReplayBufferMemoryPatches;
+  rdcarray<ReplayBufferPatchRange> m_ReplayBufferRestoreRanges;
+  std::map<ResourceId, Intervals<bool>> m_ReplayPatchRestoreMemory;
+  bool m_ReplayPatchCaptureChecked = false;
+  rdcstr m_ReplayPatchCaptureError;
+  std::map<ResourceId, uint32_t> m_ReplayPatchFirstReads;
+  struct ReplayPatchRead
+  {
+    ReplayBufferPatchRange range;
+    uint32_t eventId;
+  };
+  rdcarray<ReplayPatchRead> m_ReplayPatchReads;
+  ReplayResourceAccessIndex m_ReplayPatchReadIndex;
+  std::set<ResourceId> m_ReplayPatchReadIndexBuffers;
+  uint32_t m_ReplayPatchReadLastEvent = 0;
+  bool m_ReplayPatchReadsComplete = true;
+  rdcstr m_ReplayPatchReadEvidenceError;
+  VulkanReplayBindingEvidenceBudget m_ReplayBindingEvidenceBudget;
+  void InvalidateReplayBindingEvidence(const char *reason);
+  uint32_t m_ReplayPatchFirstAffectedEvent = 0;
+  uint32_t m_ReplayPatchAnchorEvent = 0;
+  bool m_ReplayPatchAnchorAttempted = false;
+  uint32_t m_ReplayPatchFirstConsumer = 0;
+  void RecordReplayPatchUniformInputs(VulkanEventNode &action, const VulkanStatePipeline &pipeline);
+  void RecordReplayDescriptorOffsets(rdcarray<VulkanStatePipeline::DescriptorAndOffsets> &sets,
+                                     ResourceId layout, uint32_t firstSet, uint32_t setCount,
+                                     uint32_t offsetCount, const uint32_t *offsets);
+  void RecordReplayPatchSubmittedReads(const VulkanEventNode &action, uint32_t event);
+  void PrepareReplayPatchReadIndex(const std::set<ResourceId> &validatedBuffers);
+  bool CanBuildReplayPatchAnchor(uint32_t target, rdcstr &reason);
+  rdcstr SetReplayBufferPatches(const rdcarray<ReplayBufferPatch> &patches);
+  void DestroyReplayBufferPatches();
+  void ApplyReplayBufferPatches(VkCommandBuffer cmd);
+  void ApplyReplayBufferMemoryPatches(VkDeviceMemory memory, uint64_t offset, void *data,
+                                      uint64_t size);
+  // Native resource versions and the CPU cursor for a bounded primary-command-buffer prefix.
+  // Kept separate from presentation snapshots: these are copied back into the original resources.
+  struct ReplayCheckpointContent
+  {
+    ~ReplayCheckpointContent();
+    const VkDevDispatchTable *dispatch = NULL;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkBuffer sourceBuffer = VK_NULL_HANDLE;
+    VkImage sourceImage = VK_NULL_HANDLE;
+    uint64_t bytes = 0, copyBytes = 0;
+    bool populated = false, releaseSafe = true;
+  };
+  struct ReplayCheckpointResource
+  {
+    ResourceId source;
+    VkBuffer sourceBuffer = VK_NULL_HANDLE;
+    VkImage sourceImage = VK_NULL_HANDLE;
+    std::shared_ptr<ReplayCheckpointContent> version;
+    uint64_t copyBytes = 0;
+    ImageState imageState;
+    bool shared = false;
+  };
+  enum class ReplayCheckpointKind
+  {
+    PartialCommand,
+    FrameInitial,
+    CompletedSubmission,
+  };
+  struct ReplayCheckpoint
+  {
+    ReplayCheckpointKind kind = ReplayCheckpointKind::PartialCommand;
+    uint32_t eventId = 0;
+    uint64_t serial = 0;
+    // Conservative CPU ownership charge, admitted before copying any variable-sized state.
+    uint64_t metadataBytes = 0;
+    VulkanRenderState renderState;
+    rdcarray<CommandBufferNode> partialStack;
+    rdcflatmap<ResourceId, ImageState> cmdImageStates;
+    ResourceId lastCmdBuffer, pushCommandBuffer;
+    uint32_t curEventID = 0, activeSubpass = 0;
+    bool renderPassOpen = false;
+    rdcarray<VkImageMemoryBarrier> endBarriers;
+    rdcarray<ReplayCheckpointResource> resources;
+  };
+  ReplayCheckpointConfig m_CheckpointConfig;
+  ReplayCheckpointStats m_CheckpointStats;
+  rdcarray<ReplayCheckpointCandidate> m_CheckpointCandidates;
+  rdcarray<ReplayCheckpoint *> m_Checkpoints;
+  uint64_t m_CheckpointSerial = 0;
+  bool m_CheckpointCaptureSafe = false;
+  // Original capture usage is immutable after loading; edits add their mutable memory separately.
+  bool m_CheckpointWriteUsageCached = false;
+  std::set<ResourceId> m_CheckpointWrittenResources;
+  std::map<ResourceId, rdcarray<uint32_t>> m_CheckpointPhysicalWrites, m_CheckpointContentWrites;
+  std::map<ResourceId, std::weak_ptr<ReplayCheckpointContent>> m_CheckpointResidentVersions;
+  std::set<ResourceId> m_CheckpointHostWrittenUnits;
+  uint64_t m_CheckpointPhysicalWriteCount = 0;
+  bool m_CheckpointPhysicalWritesComplete = true, m_CheckpointWriteIndexPrepared = false;
+  bool m_CheckpointWriteIndexComplete = false;
+  rdcstr m_CheckpointWriteIndexReason;
+  void RecordReplayCheckpointAttachments(VulkanEventNode &action, const VulkanRenderState &state);
+  void RecordReplayCheckpointSubmittedWrites(const VulkanEventNode &action, uint32_t event);
+  void PrepareReplayCheckpointWriteIndex();
+  void ForgetReplayCheckpointWrites(uint32_t first, uint32_t last);
+  bool CanReuseReplayCheckpointContents(const ReplayCheckpointResource &resource) const;
+  bool DrainReplayCheckpointWork();
+  uint64_t ReplayCheckpointAllocatedBytes(const ReplayCheckpoint *pending = NULL) const;
+  // Actual submitted queues and complete VkSubmitInfo endpoints, gathered during loading. A
+  // queue family alone does not prove serial execution when more than one queue was used.
+  std::set<ResourceId> m_CheckpointSubmittedQueues;
+  std::set<uint32_t> m_CheckpointSubmissionEnds;
+  bool m_CheckpointSubmissionCaptureSafe = false;
+  bool m_CheckpointFileOrderReplay = false, m_CheckpointFileOrderFailed = false;
+  bool m_CheckpointSaveSubmissions = false;
+  ReplayCheckpoint *m_CheckpointFileOrderRestore = NULL;
+  uint32_t m_CheckpointSkippedSubmissions = 0, m_CheckpointExecutedSubmissions = 0;
+  void ConfigureReplayCheckpoints(const ReplayCheckpointConfig &config,
+                                  const rdcarray<ReplayCheckpointCandidate> &candidates);
+  void InvalidateReplayCheckpoints(uint32_t firstAffectedEvent = 0);
+  ReplayCheckpointStats GetReplayCheckpointStats();
+  void DestroyReplayCheckpoint(ReplayCheckpoint *checkpoint);
+  bool CheckReplayCheckpointCapture(rdcstr &reason);
+  bool CheckReplayCheckpointResourceReplacements();
+  bool ReplayCheckpointCandidateSelected(uint32_t eventId, ReplayCheckpointKind kind) const;
+  bool ReplayCheckpointIsPatchAnchor(uint32_t eventId, ReplayCheckpointKind kind) const;
+  bool CheckReplayCheckpointInterval(const ReplayCheckpoint &checkpoint, uint32_t target,
+                                     rdcstr *reason = NULL);
+  uint32_t RestoreReplayCheckpoint(uint32_t endEventID, ReplayLogType replayType);
+  void SaveReplayCheckpoint(uint32_t endEventID, ReplayLogType replayType,
+                            ReplayCheckpointKind kind = ReplayCheckpointKind::PartialCommand);
+  bool ReplayCheckpointSubmissionSkipped(uint32_t endEventID);
+  bool ReplayCheckpointIsProtected(const ReplayCheckpoint &checkpoint,
+                                   const ReplayCheckpoint &building) const;
+  bool CopyReplayCheckpointResources(ReplayCheckpoint &checkpoint, bool restore);
+  // One actual ordinary replay cursor. It owns no snapshots and is consumed on each request.
+  struct LiveForwardState
+  {
+    bool valid = false;
+    uint32_t eventId = 0, beginEvent = 0, pendingTarget = 0, subpass = 0;
+    uint64_t generation = 0, pendingGeneration = 0, completedGeneration = 0;
+    ResourceId commandBuffer, pushCommandBuffer, renderPass;
+    bool renderPassActive = false;
+    rdcstr reason = "noOrdinaryTarget";
+  } m_LiveForward;
+  void InvalidateLiveForward(const char *reason);
+  bool CanReplayLiveForward(uint32_t target, rdcstr &reason);
+  void CompleteLiveForwardTarget(uint32_t eventId);
+  void FinishLiveForwardRequest(uint32_t eventId, bool ordinaryRoot, bool ordinaryTarget,
+                                bool succeeded);
+
   // immutable creation data
   VulkanCreationInfo m_CreationInfo;
 
@@ -1167,6 +1479,7 @@ private:
   void StartFrameCapture(DeviceOwnedWindow devWnd);
   bool EndFrameCapture(DeviceOwnedWindow devWnd);
   bool DiscardFrameCapture(DeviceOwnedWindow devWnd);
+  bool HasFrameCaptureWork() override { return Atomic::CmpExch32(&m_BridgeSubmitSeen, 0, 0) != 0; }
 
   ResourceId GetIDForUserObject(void *object);
   uint32_t SetObjectAnnotation(void *object, const char *key, RENDERDOC_AnnotationType valueType,
@@ -1198,12 +1511,6 @@ private:
   ResourceDescription &GetResourceDesc(ResourceId id);
 
   void ApplyInitialContents();
-
-  void AddEventResourceUsage(ResourceId id, ResourceUsage usage)
-  {
-    RDCASSERT(IsLoading(m_State));
-    m_LoadingEventNode.AddResourceUsage(id, usage);
-  }
 
   rdcarray<APIEvent> m_Events;
   VulkanEventNode m_LoadingEventNode;
@@ -1268,16 +1575,10 @@ private:
 
   VulkanEventNode &GetLastEventNode()
   {
-    RDCASSERT(IsLoading(m_State));
     rdcarray<VulkanEventNode> &eventNodes =
         (m_LastCmdBufferID != ResourceId() ? m_BakedCmdBufferInfo[m_LastCmdBufferID].eventNodes
                                            : m_EventNodes);
     return eventNodes.back();
-  }
-  VulkanEventNode &GetLoadingEventNode()
-  {
-    RDCASSERT(IsLoading(m_State));
-    return m_LoadingEventNode;
   }
 
   void BakeEventNodes(ActionDescription &rootAction);
@@ -1386,7 +1687,9 @@ public:
     m_State = CaptureState::StructuredExport;
   }
   void Shutdown();
-  void ReplayLog(uint32_t startEventID, uint32_t endEventID, ReplayLogType replayType);
+  void ReplayLog(uint32_t startEventID, uint32_t endEventID, ReplayLogType replayType,
+                 bool allowCheckpoints = false, bool ordinaryRoot = false,
+                 bool ordinaryTarget = false);
   void ReplayDraw(VkCommandBuffer cmd, const ActionDescription &action);
   RDResult ReadLogInitialisation(RDCFile *rdc, bool storeStructuredBuffers);
 
@@ -1438,8 +1741,6 @@ public:
                                 VkDeviceSize memoryOffset);
   void UntrackBufferAddress(VkDevice device, VkBuffer buffer);
   void GetResIDFromAddr(GPUAddressRange::Address addr, ResourceId &id, uint64_t &offs);
-  // overload to just return the id in case the offset isn't needed
-  ResourceId GetResIDFromAddr(GPUAddressRange::Address addr);
 
   ResourceId GetASFromAddr(VkDeviceAddress addr);
 
@@ -1479,7 +1780,8 @@ public:
   void AddPendingCommandBuffer(VkCommandBuffer cmd);
   void AddFreeCommandBuffer(VkCommandBuffer cmd);
   void SubmitCmds(VkSemaphore *unwrappedWaitSemaphores = NULL,
-                  VkPipelineStageFlags *waitStageMask = NULL, uint32_t waitSemaphoreCount = 0);
+                  VkPipelineStageFlags *waitStageMask = NULL, uint32_t waitSemaphoreCount = 0,
+                  VkFence unwrappedCompletionFence = VK_NULL_HANDLE);
   VkSemaphore GetNextSemaphore();
   void SubmitSemaphores();
   void FlushQ();
@@ -3367,69 +3669,4 @@ public:
                                              uint64_t *pSwapchainTimingPropertiesCounter);
   VkResult vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice device, VkSwapchainKHR swapchain,
                                                    uint32_t size);
-
-  // VK_KHR_device_address_commands
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdBindIndexBuffer3KHR, VkCommandBuffer commandBuffer,
-                                const VkBindIndexBuffer3InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdBindVertexBuffers3KHR, VkCommandBuffer commandBuffer,
-                                uint32_t firstBinding, uint32_t bindingCount,
-                                const VkBindVertexBuffer3InfoKHR *pBindingInfos);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdCopyMemoryKHR, VkCommandBuffer commandBuffer,
-                                const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdCopyImageToMemoryKHR, VkCommandBuffer commandBuffer,
-                                const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdCopyMemoryToImageKHR, VkCommandBuffer commandBuffer,
-                                const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdCopyQueryPoolResultsToMemoryKHR,
-                                VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                                uint32_t firstQuery, uint32_t queryCount,
-                                const VkStridedDeviceAddressRangeKHR *pDstRange,
-                                VkAddressCommandFlagsKHR dstFlags,
-                                VkQueryResultFlags queryResultFlags);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDispatchIndirect2KHR, VkCommandBuffer commandBuffer,
-                                const VkDispatchIndirect2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawIndexedIndirect2KHR, VkCommandBuffer commandBuffer,
-                                const VkDrawIndirect2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawIndirect2KHR, VkCommandBuffer commandBuffer,
-                                const VkDrawIndirect2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdFillMemoryKHR, VkCommandBuffer commandBuffer,
-                                const VkDeviceAddressRangeKHR *pDstRange,
-                                VkAddressCommandFlagsKHR dstFlags, uint32_t data);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdUpdateMemoryKHR, VkCommandBuffer commandBuffer,
-                                const VkDeviceAddressRangeKHR *pDstRange,
-                                VkAddressCommandFlagsKHR dstFlags, VkDeviceSize dataSize,
-                                const void *pData);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawMeshTasksIndirectCount2EXT,
-                                VkCommandBuffer commandBuffer,
-                                const VkDrawIndirectCount2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdWriteMarkerToMemoryAMD, VkCommandBuffer commandBuffer,
-                                const VkMemoryMarkerInfoAMD *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdBeginConditionalRendering2EXT,
-                                VkCommandBuffer commandBuffer,
-                                const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawMeshTasksIndirect2EXT, VkCommandBuffer commandBuffer,
-                                const VkDrawIndirect2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdBeginTransformFeedback2EXT, VkCommandBuffer commandBuffer,
-                                uint32_t firstCounterRange, uint32_t counterRangeCount,
-                                const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdBindTransformFeedbackBuffers2EXT,
-                                VkCommandBuffer commandBuffer, uint32_t firstBinding,
-                                uint32_t bindingCount,
-                                const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawIndirectByteCount2EXT, VkCommandBuffer commandBuffer,
-                                uint32_t instanceCount, uint32_t firstInstance,
-                                const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
-                                uint32_t counterOffset, uint32_t vertexStride);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdEndTransformFeedback2EXT, VkCommandBuffer commandBuffer,
-                                uint32_t firstCounterRange, uint32_t counterRangeCount,
-                                const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawIndexedIndirectCount2KHR,
-                                VkCommandBuffer commandBuffer,
-                                const VkDrawIndirectCount2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(void, vkCmdDrawIndirectCount2KHR, VkCommandBuffer commandBuffer,
-                                const VkDrawIndirectCount2InfoKHR *pInfo);
-  IMPLEMENT_FUNCTION_SERIALISED(VkResult, vkCreateAccelerationStructure2KHR, VkDevice device,
-                                const VkAccelerationStructureCreateInfo2KHR *pCreateInfo,
-                                const VkAllocationCallbacks *pAllocator,
-                                VkAccelerationStructureKHR *pAccelerationStructure);
 };

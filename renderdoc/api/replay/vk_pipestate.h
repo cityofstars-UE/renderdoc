@@ -1329,7 +1329,7 @@ If the list is empty, multiview is disabled and rendering is as normal.
 )");
   rdcarray<uint32_t> multiviews;
 
-  DOCUMENT(R"(If ``VK_QCOM_fragment_density_map_offset`` is enabled, contains a list of offsets applied 
+  DOCUMENT(R"(If ``VK_QCOM_fragment_density_map_offset`` is enabled, contains a list of offsets applied
 to the fragment density map during rendering.
 
 If the list is empty, ``fdm_offset`` is disabled and rendering is as normal.
@@ -1612,9 +1612,14 @@ The full current Vulkan pipeline state.
 struct State
 {
 #if !defined(RENDERDOC_EXPORTS)
-  // disallow creation/copy of this object externally
+  // External tools obtain states from the replay controller. Native clients can copy a returned
+  // value to keep published UI metadata stable while the controller fetches the next event.
   State() = delete;
+#if defined(SWIG)
   State(const State &) = delete;
+#else
+  State(const State &) = default;
+#endif
 #endif
 
   DOCUMENT(R"(The currently bound compute pipeline, if any.

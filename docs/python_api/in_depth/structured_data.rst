@@ -12,7 +12,7 @@ The type of an object is defined by :data:`~renderdoc.SDObject.type` of type :cl
 
 The value of an object is stored in an :class:`~renderdoc.SDObjectData`. In this value storage the size of the element is irrelevant, it is always stored with the maximum possible precision. In python without an unsigned/signed integer distinction care should be taken to access through the correct member especially when modifying the value of a structured object. For :data:`~renderdoc.SDBasic.Buffer` values they are not stored directly but instead as an index into a separate list of buffers. See below with serialised capture data for more information.
 
-The :class:`~renderdoc.SDObject` object contains a number of helper accessors and functions for fetching its contents as different types as well as for modifying it if this is a mutable object. 
+The :class:`~renderdoc.SDObject` object contains a number of helper accessors and functions for fetching its contents as different types as well as for modifying it if this is a mutable object.
 
 Serialised Capture data
 -----------------------

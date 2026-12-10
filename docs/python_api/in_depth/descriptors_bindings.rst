@@ -9,7 +9,7 @@ This removes a significant amount of API-specific complexity or variance in bind
     By its nature this abstraction is complex and doesn't map directly to any one API's concepts.
 
     For the large majority of use cases you *very likely* do not need something more complex than the :class:`~renderdoc.PipeState` helper.
-    
+
     You should only delve into the details below if this high-level helper does not provide the information you need like specific binding points, or you want API-specific information not represented in the information from that helper.
 
 Access to descriptors or fixed resource bindings is an area of graphics APIs that varies significantly between each API. To avoid implementing a large amount of access code duplicated per-API with each API's quirks, RenderDoc builds the high-level helper on top of a more detailed and more direct abstraction.
@@ -85,7 +85,7 @@ For example if a texture "DiffuseTexture" was element ``[2]`` in the shader refl
     access.index == 2
     access.arrayElement == 0
 
-.. note:: 
+.. note::
     On some APIs, it is possible for descriptor accesses to go directly to a descriptor store from shader code with no binding or reflection information declared at all. In this case the :data:`~renderdoc.DescriptorAccess.index` member will be set to :data:`~renderdoc.DescriptorAccess.NoShaderBinding`.
 
 Location and binding information

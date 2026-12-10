@@ -23,7 +23,7 @@ Once the user has gone to the texture viewer and picked a pixel they like at the
             [qrenderdoc.DialogButton.Yes, qrenderdoc.DialogButton.No, qrenderdoc.DialogButton.Cancel],
             "Ready?",
         )
-        
+
         if choice == qrenderdoc.DialogButton.Cancel:
             return
 
@@ -117,7 +117,7 @@ Picking the first of these, we can then :ref:`move to that event <currentevent>`
 .. highlight:: python
 .. code:: python
 
-    if refl is None or not refl.debugInfo.debuggable:
+    if not refl.debugInfo.debuggable:
         print("Shader can't be debugged:")
         print(refl.debugInfo.debugStatus)
         return

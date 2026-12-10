@@ -29,6 +29,7 @@
 #include <QScrollBar>
 #include <QXmlStreamWriter>
 #include "Code/Resources.h"
+#include "Widgets/ComputeDebugSelector.h"
 #include "Widgets/Extended/RDHeaderView.h"
 #include "flowlayout/FlowLayout.h"
 #include "toolwindowmanager/ToolWindowManager.h"
@@ -55,9 +56,18 @@ Q_DECLARE_METATYPE(GLVBIBTag);
 struct GLReadOnlyTag
 {
   GLReadOnlyTag() = default;
-  GLReadOnlyTag(uint32_t reg, ResourceId id) : reg(reg), ID(id) {}
+  GLReadOnlyTag(uint32_t reg, ResourceId id) : reg(reg), ID(id)
+  {
+    descriptor.resource = id;
+  }
+  GLReadOnlyTag(uint32_t reg, const Descriptor &desc)
+      : reg(reg), ID(desc.resource), descriptor(desc), hasDescriptor(true)
+  {
+  }
   uint32_t reg = 0;
   ResourceId ID;
+  Descriptor descriptor;
+  bool hasDescriptor = false;
 };
 
 Q_DECLARE_METATYPE(GLReadOnlyTag);
@@ -69,6 +79,19 @@ struct GLReadWriteTag
                  uint64_t offs, uint64_t sz)
       : readWriteType(readWriteType), rwIndex(index), reg(reg), ID(id), offset(offs), size(sz)
   {
+    descriptor.resource = id;
+  }
+  GLReadWriteTag(GLReadWriteType readWriteType, uint32_t index, uint32_t reg,
+                 const Descriptor &desc, uint64_t offs, uint64_t sz)
+      : readWriteType(readWriteType),
+        rwIndex(index),
+        reg(reg),
+        ID(desc.resource),
+        offset(offs),
+        size(sz),
+        descriptor(desc),
+        hasDescriptor(true)
+  {
   }
   GLReadWriteType readWriteType = GLReadWriteType::Atomic;
   uint32_t rwIndex = 0;
@@ -76,6 +99,8 @@ struct GLReadWriteTag
   ResourceId ID;
   uint64_t offset = 0;
   uint64_t size = 0;
+  Descriptor descriptor;
+  bool hasDescriptor = false;
 };
 
 Q_DECLARE_METATYPE(GLReadWriteTag);
@@ -85,6 +110,8 @@ GLPipelineStateViewer::GLPipelineStateViewer(ICaptureContext &ctx, PipelineState
     : QFrame(parent), ui(new Ui::GLPipelineStateViewer), m_Ctx(ctx), m_Common(common)
 {
   ui->setupUi(this);
+
+  m_ComputeDebugSelector = new ComputeDebugSelector(this);
 
   const QIcon &action = Icons::action();
   const QIcon &action_hover = Icons::action_hover();
@@ -207,10 +234,8 @@ GLPipelineStateViewer::GLPipelineStateViewer(ICaptureContext &ctx, PipelineState
     QObject::connect(res, &RDTreeWidget::itemActivated, this,
                      &GLPipelineStateViewer::resource_itemActivated);
 
-  QObject::connect(ui->computeDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::computeDebugSelector_clicked);
-  QObject::connect(ui->pixelDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::pixelDebugSelector_clicked);
+  QObject::connect(m_ComputeDebugSelector, &ComputeDebugSelector::beginDebug, this,
+                   &GLPipelineStateViewer::computeDebugSelector_beginDebug);
 
   {
     QMenu *extensionsMenu = new QMenu(this);
@@ -594,6 +619,52 @@ ResourceId GLPipelineStateViewer::GetResource(RDTreeWidgetItem *item)
   return ResourceId();
 }
 
+bool GLPipelineStateViewer::GetTextureHistoryDetails(RDTreeWidgetItem *item,
+                                                     Subresource &subresource,
+                                                     CompType &typeCast)
+{
+  subresource = Subresource();
+
+  ResourceId resource = GetResource(item);
+  TextureDescription *tex = m_Ctx.GetTexture(resource);
+  if(tex == NULL)
+    return false;
+
+  typeCast = tex->format.compType;
+
+  QVariant tag = item->tag();
+  Descriptor descriptor;
+  bool hasDescriptor = false;
+  if(tag.canConvert<GLReadOnlyTag>())
+  {
+    const GLReadOnlyTag readOnly = tag.value<GLReadOnlyTag>();
+    if(readOnly.hasDescriptor)
+    {
+      descriptor = readOnly.descriptor;
+      hasDescriptor = true;
+    }
+  }
+  else if(tag.canConvert<GLReadWriteTag>())
+  {
+    const GLReadWriteTag readWrite = tag.value<GLReadWriteTag>();
+    if(readWrite.hasDescriptor)
+    {
+      descriptor = readWrite.descriptor;
+      hasDescriptor = true;
+    }
+  }
+
+  if(hasDescriptor && descriptor.resource == resource)
+  {
+    subresource.mip = descriptor.firstMip;
+    subresource.slice = descriptor.firstSlice;
+    typeCast = descriptor.format.compType;
+  }
+
+  subresource.sample = tex->msSamp > 1 ? TextureDisplay::ResolveSamples : 0;
+  return true;
+}
+
 void GLPipelineStateViewer::on_showUnused_toggled(bool checked)
 {
   setState();
@@ -675,7 +746,7 @@ void GLPipelineStateViewer::setViewDetails(RDTreeWidgetItem *node, TextureDescri
 void GLPipelineStateViewer::addImageSamplerRow(const Descriptor &descriptor,
                                                const SamplerDescriptor &samplerDescriptor,
                                                uint32_t reg, const ShaderResource *shaderTex,
-                                               bool usedSlot,
+                                               const ShaderSampler *shaderSamp, bool usedSlot,
                                                const GLPipe::TextureCompleteness *texCompleteness,
                                                RDTreeWidgetItem *textures, RDTreeWidgetItem *samplers)
 {
@@ -794,7 +865,7 @@ void GLPipelineStateViewer::addImageSamplerRow(const Descriptor &descriptor,
           setViewDetails(node, tex, descriptor.firstMip, descriptor.numMips, 0, ~0U, texCompleteness);
       }
 
-      node->setTag(QVariant::fromValue(GLReadOnlyTag(reg, descriptor.resource)));
+      node->setTag(QVariant::fromValue(GLReadOnlyTag(reg, descriptor)));
 
       if(!filledSlot)
         setEmptyRow(node);
@@ -883,7 +954,7 @@ void GLPipelineStateViewer::addImageSamplerRow(const Descriptor &descriptor,
           samplerDescriptor.mipBias,
       });
 
-      node->setTag(QVariant::fromValue(GLReadOnlyTag(reg, descriptor.resource)));
+      node->setTag(QVariant::fromValue(GLReadOnlyTag(reg, descriptor)));
 
       if(!filledSlot)
         setEmptyRow(node);
@@ -1103,7 +1174,7 @@ void GLPipelineStateViewer::addReadWriteRow(const Descriptor &descriptor, uint32
         {binding, slotname, descriptor.resource, dimensions, format, access, QString()});
 
     node->setTag(QVariant::fromValue(
-        GLReadWriteTag(readWriteType, index, reg, descriptor.resource, offset, length)));
+        GLReadWriteTag(readWriteType, index, reg, descriptor, offset, length)));
 
     if(tex)
       setViewDetails(node, tex, descriptor.firstMip, descriptor.numMips, descriptor.firstSlice,
@@ -1280,7 +1351,6 @@ void GLPipelineStateViewer::clearState()
   ui->stencils->clear();
 
   ui->computeDebugSelector->setEnabled(false);
-  ui->pixelDebugSelector->setEnabled(false);
 }
 
 void GLPipelineStateViewer::setShaderState(const GLPipe::Shader &stage, RDLabel *pipeline,
@@ -1758,16 +1828,21 @@ void GLPipelineStateViewer::setState()
 
           const ShaderReflection *refl = shaderRefls[(uint32_t)stage];
 
+          const ShaderSampler *shaderSamp = NULL;
           const ShaderResource *shaderTex = NULL;
 
           const DescriptorAccess &access = stageAccesses[(uint32_t)stage];
           usedSlot = !access.staticallyUnused && access.type != DescriptorType::Unknown;
 
           if(refl && access.type != DescriptorType::Unknown)
+          {
             shaderTex = &refl->readOnlyResources[access.index];
+            shaderSamp = &refl->samplers[access.index];
+          }
 
-          addImageSamplerRow(m_Descriptors[i], m_SamplerDescriptors[i], reg, shaderTex, usedSlot,
-                             texCompleteness, &textures[(uint32_t)stage], &samplers[(uint32_t)stage]);
+          addImageSamplerRow(m_Descriptors[i], m_SamplerDescriptors[i], reg, shaderTex, shaderSamp,
+                             usedSlot, texCompleteness, &textures[(uint32_t)stage],
+                             &samplers[(uint32_t)stage]);
         }
       }
       else if(m_Locations[i].category == DescriptorCategory::ReadWriteResource)
@@ -2333,7 +2408,7 @@ void GLPipelineStateViewer::setState()
         {
           if(r)
             setViewDetails(node, tex, r->firstMip, 1, r->firstSlice, r->numSlices);
-          node->setTag(QVariant::fromValue(GLReadOnlyTag(0, p)));
+          node->setTag(QVariant::fromValue(GLReadOnlyTag(0, *r)));
         }
 
         if(p == ResourceId())
@@ -2425,7 +2500,10 @@ void GLPipelineStateViewer::setState()
         if(tex)
         {
           setViewDetails(node, tex, mip, 1, slice, numSlices);
-          node->setTag(QVariant::fromValue(GLReadOnlyTag(0, ds)));
+          const Descriptor &descriptor =
+              dsIdx == 0 ? state.framebuffer.drawFBO.depthAttachment
+                         : state.framebuffer.drawFBO.stencilAttachment;
+          node->setTag(QVariant::fromValue(GLReadOnlyTag(0, descriptor)));
         }
 
         if(ds == ResourceId())
@@ -2594,7 +2672,56 @@ void GLPipelineStateViewer::setState()
   ui->stencils->clearSelection();
   ui->stencils->endUpdate();
 
-  m_Common.SetupDebugSelectors(ui->computeDebugSelector, ui->pixelDebugSelector);
+  // set up thread debugging inputs
+  bool enableDebug = m_Ctx.APIProps().shaderDebugging && state.computeShader.reflection &&
+                     state.computeShader.reflection->debugInfo.debuggable && action &&
+                     (action->flags & ActionFlags::Dispatch);
+  if(enableDebug)
+  {
+    // Validate dispatch/threadgroup dimensions
+    enableDebug &= action->dispatchDimension[0] > 0;
+    enableDebug &= action->dispatchDimension[1] > 0;
+    enableDebug &= action->dispatchDimension[2] > 0;
+
+    const rdcfixedarray<uint32_t, 3> &threadDims =
+        (action->dispatchThreadsDimension[0] == 0)
+            ? state.computeShader.reflection->dispatchThreadsDimension
+            : action->dispatchThreadsDimension;
+    enableDebug &= threadDims[0] > 0;
+    enableDebug &= threadDims[1] > 0;
+    enableDebug &= threadDims[2] > 0;
+  }
+
+  if(enableDebug)
+  {
+    ui->computeDebugSelector->setEnabled(true);
+
+    // set maximums for CS debugging
+    m_ComputeDebugSelector->SetThreadBounds(
+        action->dispatchDimension, (action->dispatchThreadsDimension[0] == 0)
+                                       ? state.computeShader.reflection->dispatchThreadsDimension
+                                       : action->dispatchThreadsDimension);
+
+    ui->computeDebugSelector->setToolTip(
+        tr("Debug this compute shader by specifying group/thread ID or dispatch ID"));
+  }
+  else
+  {
+    ui->computeDebugSelector->setEnabled(false);
+
+    if(!m_Ctx.APIProps().shaderDebugging)
+      ui->computeDebugSelector->setToolTip(tr("This API does not support shader debugging"));
+    else if(!action || !(action->flags & ActionFlags::Dispatch))
+      ui->computeDebugSelector->setToolTip(tr("No dispatch selected"));
+    else if(!state.computeShader.reflection)
+      ui->computeDebugSelector->setToolTip(tr("No compute shader bound"));
+    else if(!state.computeShader.reflection->debugInfo.debuggable)
+      ui->computeDebugSelector->setToolTip(
+          tr("This shader doesn't support debugging: %1")
+              .arg(state.computeShader.reflection->debugInfo.debugStatus));
+    else
+      ui->computeDebugSelector->setToolTip(tr("Invalid dispatch/threadgroup dimensions."));
+  }
 
   // highlight the appropriate stages in the flowchart
   if(action == NULL)
@@ -3946,4 +4073,100 @@ void GLPipelineStateViewer::on_meshView_clicked()
   if(!m_Ctx.HasMeshPreview())
     m_Ctx.ShowMeshPreview();
   ToolWindowManager::raiseToolWindow(m_Ctx.GetMeshPreview()->Widget());
+}
+
+void GLPipelineStateViewer::on_computeDebugSelector_clicked()
+{
+  // Check whether debugging is valid for this event before showing the dialog
+  if(!m_Ctx.IsCaptureLoaded())
+    return;
+
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  RDDialog::show(m_ComputeDebugSelector);
+}
+
+void GLPipelineStateViewer::computeDebugSelector_beginDebug(const rdcfixedarray<uint32_t, 3> &group,
+                                                            const rdcfixedarray<uint32_t, 3> &thread)
+{
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  // The progress dialog can publish a newer event while this debug request is running.
+  // Retain the reflection used to start the request until the viewer has taken its own copy.
+  const ShaderReflection shaderSnapshot(*shaderDetails);
+  shaderDetails = &shaderSnapshot;
+  const ResourceId pipeline = m_Ctx.CurPipelineState().GetComputePipelineObject();
+
+  struct threadSelect
+  {
+    rdcfixedarray<uint32_t, 3> g;
+    rdcfixedarray<uint32_t, 3> t;
+  } debugThread = {
+      // g[]
+      {group[0], group[1], group[2]},
+      // t[]
+      {thread[0], thread[1], thread[2]},
+  };
+
+  bool done = false;
+  ShaderDebugTrace *trace = NULL;
+
+  m_Ctx.Replay().AsyncInvoke([&trace, &done, debugThread](IReplayController *r) {
+    trace = r->DebugThread(debugThread.g, debugThread.t);
+
+    if(trace->debugger == NULL)
+    {
+      r->FreeTrace(trace);
+      trace = NULL;
+    }
+
+    done = true;
+  });
+
+  QString debugContext = lit("Group [%1,%2,%3] Thread [%4,%5,%6]")
+                             .arg(group[0])
+                             .arg(group[1])
+                             .arg(group[2])
+                             .arg(thread[0])
+                             .arg(thread[1])
+                             .arg(thread[2]);
+
+  // wait a short while before displaying the progress dialog (which won't show if we're already
+  // done by the time we reach it)
+  for(int i = 0; !done && i < 100; i++)
+    QThread::msleep(5);
+
+  ShowProgressDialog(this, tr("Debugging %1").arg(debugContext), [&done]() { return done; });
+
+  if(!trace)
+  {
+    RDDialog::critical(
+        this, tr("Error debugging"),
+        tr("Error debugging thread - make sure a valid group and thread is selected"));
+    return;
+  }
+
+  // viewer takes ownership of the trace
+  IShaderViewer *s = m_Ctx.DebugShader(
+      shaderDetails, pipeline, trace, debugContext);
+
+  m_Ctx.AddDockWindow(s->Widget(), DockReference::AddTo, this);
 }

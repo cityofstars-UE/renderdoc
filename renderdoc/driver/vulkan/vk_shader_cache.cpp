@@ -342,8 +342,8 @@ VulkanShaderCache::VulkanShaderCache(WrappedVulkan *driver)
         SPIRVBlob &blob = m_BuiltinShaderBlobs[i][baseType][textureType];
         rdcstr source = GetDynamicEmbeddedResource(config.resource);
 
-        uint64_t inputHash = strhash(source);
-        inputHash = strhash(defines, inputHash);
+        uint32_t inputHash = strhash(source.c_str());
+        inputHash = strhash(defines.c_str(), inputHash);
 
         // bump this version if anything inside GenerateGLSLShader changes. This is used to
         // determine if we can skip the call to GenerateGLSLShader (which calls out to glslang).
@@ -507,9 +507,9 @@ rdcstr VulkanShaderCache::GetSPIRVBlob(const rdcspv::CompilationSettings &settin
 {
   RDCASSERT(!src.empty());
 
-  uint64_t hash = strhash(src);
+  uint32_t hash = strhash(src.c_str());
 
-  rdcstr typestr = "aa";
+  char typestr[3] = {'a', 'a', 0};
   typestr[0] += (char)settings.stage;
   typestr[1] += (char)settings.lang;
   hash = strhash(typestr, hash);
@@ -551,8 +551,9 @@ void VulkanShaderCache::GetPipeCacheBlob()
 {
   m_PipeCacheBlob.clear();
 
-  uint64_t hash = strhash(StringFormat::Fmt("PipelineCache%x%x", m_pDriver->GetDeviceProps().vendorID,
-                                            m_pDriver->GetDeviceProps().deviceID));
+  uint32_t hash = strhash(StringFormat::Fmt("PipelineCache%x%x", m_pDriver->GetDeviceProps().vendorID,
+                                            m_pDriver->GetDeviceProps().deviceID)
+                              .c_str());
 
   auto it = m_ShaderCache.find(hash);
 
@@ -580,7 +581,8 @@ void VulkanShaderCache::SetPipeCacheBlob(bytebuf &blob)
 
   VkPipeCacheHeader *header = (VkPipeCacheHeader *)blob.data();
 
-  uint64_t hash = strhash(StringFormat::Fmt("PipelineCache%x%x", header->vendorID, header->deviceID));
+  uint32_t hash =
+      strhash(StringFormat::Fmt("PipelineCache%x%x", header->vendorID, header->deviceID).c_str());
 
   rdcarray<uint32_t> *spirvBlob = new rdcarray<uint32_t>();
 
@@ -960,7 +962,6 @@ void VulkanShaderCache::MakeGraphicsPipelineInfo(VkGraphicsPipelineCreateInfo &p
   cb.attachmentCount = (uint32_t)pipeInfo.attachments.size();
   cb.pAttachments = atts;
 
-  bool anyWriteDisables = false;
   for(uint32_t i = 0; i < cb.attachmentCount; i++)
   {
     atts[i].blendEnable = pipeInfo.attachments[i].blendEnable;
@@ -971,25 +972,6 @@ void VulkanShaderCache::MakeGraphicsPipelineInfo(VkGraphicsPipelineCreateInfo &p
     atts[i].colorBlendOp = pipeInfo.attachments[i].blend.Operation;
     atts[i].srcColorBlendFactor = pipeInfo.attachments[i].blend.Source;
     atts[i].dstColorBlendFactor = pipeInfo.attachments[i].blend.Destination;
-
-    anyWriteDisables = anyWriteDisables || !pipeInfo.attachments[i].writeEnable;
-  }
-
-  static VkPipelineColorWriteCreateInfoEXT cw = {
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT};
-
-  static VkBool32 writeEnables[32] = {};
-  cw.attachmentCount = cb.attachmentCount;
-  cw.pColorWriteEnables = writeEnables;
-
-  if(anyWriteDisables)
-  {
-    for(uint32_t i = 0; i < cb.attachmentCount; i++)
-    {
-      writeEnables[i] = pipeInfo.attachments[i].writeEnable;
-    }
-    cw.pNext = rs.pNext;
-    rs.pNext = &cw;
   }
 
   RDCASSERT(ARRAY_COUNT(atts) >= pipeInfo.attachments.size());

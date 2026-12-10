@@ -8,11 +8,11 @@ import py_compile
 #################################################
 # Script to generate a compatible pythonXY.zip for a python version as
 # RenderDoc expects to distribute the standard library.
-# 
+#
 # Normally the 'embeddable package' includes this, but not every version
 # of python has that - some versions are provided as source only if they
 # are security-only releases.
-# 
+#
 # These are not generated bitwise identically to the python.org zips for
 # unknown reasons, more than just a timestamp/checksum.
 #
