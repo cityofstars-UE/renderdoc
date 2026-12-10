@@ -1,0 +1,321 @@
+snapshot_date: "2026-12-10"
+snapshot_timezone: "Asia/Shanghai"
+policy:
+  official_baseline: "v1.x"
+  docs_branch: "meta/tracking"
+  tracking_prefix: "track/"
+  notes:
+    - "Priority 1 and 2 branches are fetched locally as depth=1, filter=blob:none."
+    - "Reference-only branches are recorded but not fetched into this repository."
+    - "Never commit tracking documents onto track/* branches."
+
+branches:
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "main"
+    local_branch: "track/tinecma-main"
+    priority: 1
+    status: active
+    fetched: true
+    head: "1a764693f26fee4076d784ec66469713a3d6dc7d"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "Steam-Cod"
+    local_branch: "track/tinecma-steam-cod"
+    priority: 1
+    status: active
+    fetched: true
+    head: "1909a0c516cff4ac5cf35418451b3b8bfc149662"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "Wuthering-Waves"
+    local_branch: "track/tinecma-wuwa"
+    priority: 1
+    status: active
+    fetched: true
+    head: "775f08d2057dd9ba35b4110e4c7026afefa61569"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "DF研究"
+    local_branch: "track/tinecma-df"
+    priority: 1
+    status: active
+    fetched: true
+    head: "b926fccd36567b09889ac2639f02650bcbca50d6"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "endfield/import"
+    local_branch: "track/tinecma-endfield"
+    priority: 1
+    status: active
+    fetched: true
+    head: "1641783fe911b3f0d67f41df194022f4e38295ac"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "Naraka"
+    local_branch: "track/tinecma-naraka"
+    priority: 2
+    status: active
+    fetched: true
+    head: "002586464a4ab5746afab882a02345c62175e274"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "Naraka&Mobile"
+    local_branch: "track/tinecma-naraka-mobile"
+    priority: 2
+    status: active
+    fetched: true
+    head: "c4a480ceb0458a1992bb21e4382723b8a1494205"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "Arena-Breakout-Infinite"
+    local_branch: "track/tinecma-arena-breakout"
+    priority: 2
+    status: active
+    fetched: true
+    head: "408e9f5a3343599e68b44e4f9106cd1a92822a88"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "master"
+    local_branch: null
+    priority: reference
+    status: superseded
+    fetched: false
+    head: "173d9afb7bd9e1d2cf682160bc6bc04b4478fedb"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "cursor/ace-inject-bypass"
+    local_branch: null
+    priority: reference
+    status: historical
+    fetched: false
+    head: "5f510a18b680965c5e8468af07aa1865f1898dd0"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "cursor/project-memory-rules"
+    local_branch: null
+    priority: reference
+    status: historical
+    fetched: false
+    head: "357fa9d09d1d509d24e648c96d2095276b6d2393"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "mumu2"
+    local_branch: null
+    priority: reference
+    status: tooling-reference
+    fetched: false
+    head: "23446c8f6a915a831674c84d7b235ac10ca2220c"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "wangzhe-scene-restore"
+    local_branch: null
+    priority: reference
+    status: unrelated-scene-research
+    fetched: false
+    head: "9ff4e97163fb1e6fb0725abdd2ad4512b174cbd0"
+
+  - project: "Tinenc/GraphicsDebugger"
+    remote: "tinecma"
+    repository: "https://github.com/Tinenc/GraphicsDebugger"
+    upstream_branch: "王者场景还原"
+    local_branch: null
+    priority: reference
+    status: unrelated-scene-research
+    fetched: false
+    head: "9b0fc079779a2c164a8c3fa53c154d57dd49a1af"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "tinecmatool/threadctx-inject"
+    local_branch: "track/tinecma-threadctx"
+    priority: 1
+    status: active
+    fetched: true
+    head: "417cbfd30aa358147be6f2cb470647e0e7bc41be"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "tinecmatool/manualmap-inject"
+    local_branch: "track/tinecma-manualmap"
+    priority: 1
+    status: active
+    fetched: true
+    head: "0215c9f84716b5f3edfb6b3759d9e39260537556"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "tinecmatool/mumu"
+    local_branch: "track/tinecma-mumu"
+    priority: 2
+    status: active
+    fetched: true
+    head: "2f2fd6269940be8ab8e5d278896d145dd379120f"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "tinecmatool/naraka-inject"
+    local_branch: "track/tinecma-naraka-inject"
+    priority: 2
+    status: active
+    fetched: true
+    head: "b35d42d44f46ab8f054bcb226688e2be3963230a"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "main"
+    local_branch: null
+    priority: reference
+    status: historical-toolset
+    fetched: false
+    head: "46f47a211e3ea266fa5d73d412bfad713efb1831"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "endfield/import"
+    local_branch: null
+    priority: reference
+    status: historical-import
+    fetched: false
+    head: "f84dac2444c7d4ae12360d1656f09c5a3b539b15"
+
+  - project: "Tinenc/GraphicsDebuggerRdcTools"
+    remote: "tinecma-tools"
+    repository: "https://github.com/Tinenc/GraphicsDebuggerRdcTools"
+    upstream_branch: "tinecmatool/pe-import-inject"
+    local_branch: null
+    priority: reference
+    status: high-risk-isolated
+    fetched: false
+    head: "a59a61e37330d0a1ef15e515f4bce8ef273e221b"
+
+  - project: "LesFloraison/RenderDuck"
+    remote: "renderduck"
+    repository: "https://github.com/LesFloraison/RenderDuck"
+    upstream_branch: "v1.x"
+    local_branch: "track/renderduck"
+    priority: 1
+    status: active
+    fetched: true
+    head: "9f90732e80214ca4e6d751481821232233cc4388"
+
+  - project: "WhiteLeer/my-renderdoc"
+    remote: "whiteleer"
+    repository: "https://github.com/WhiteLeer/my-renderdoc"
+    upstream_branch: "HSR"
+    local_branch: "track/whiteleer-hsr"
+    priority: 2
+    status: active
+    fetched: true
+    head: "b97d6f9b22964b0661dc3eebe4c521ec7c56a3c5"
+
+  - project: "WhiteLeer/my-renderdoc"
+    remote: "whiteleer"
+    repository: "https://github.com/WhiteLeer/my-renderdoc"
+    upstream_branch: "ZZZ"
+    local_branch: "track/whiteleer-zzz"
+    priority: 2
+    status: active
+    fetched: true
+    head: "e551c59cb0ac626d0b053bd02eee7b4e67cc3458"
+
+  - project: "WhiteLeer/my-renderdoc"
+    remote: "whiteleer"
+    repository: "https://github.com/WhiteLeer/my-renderdoc"
+    upstream_branch: "main"
+    local_branch: null
+    priority: reference
+    status: clean-baseline
+    fetched: false
+    head: "a5aaf487f08b81acbabfac16fcaf5477bc6eb82f"
+
+  - project: "butteruni/renderdoc"
+    remote: "butteruni"
+    repository: "https://github.com/butteruni/renderdoc"
+    upstream_branch: "Endfield"
+    local_branch: "track/butteruni-endfield"
+    priority: 2
+    status: active
+    fetched: true
+    head: "1e8be51a576d9ce5d2967cc8262ce1528aca54a5"
+
+  - project: "butteruni/renderdoc"
+    remote: "butteruni"
+    repository: "https://github.com/butteruni/renderdoc"
+    upstream_branch: "dev"
+    local_branch: "track/butteruni-dev"
+    priority: 2
+    status: active
+    fetched: true
+    head: "1e0477760af5c2ad5e36afb752f68a6eaf3e1730"
+
+  - project: "butteruni/renderdoc"
+    remote: "butteruni"
+    repository: "https://github.com/butteruni/renderdoc"
+    upstream_branch: "v1.x"
+    local_branch: null
+    priority: reference
+    status: historical-baseline
+    fetched: false
+    head: "76cc0c3b29cb228ae913b7be7e2247601ee21d22"
+
+  - project: "Salomelly03/RenderDoc-Hack"
+    remote: "salomelly"
+    repository: "https://github.com/Salomelly03/RenderDoc-Hack"
+    upstream_branch: "master"
+    local_branch: null
+    priority: reference
+    status: documentation-only
+    fetched: false
+    head: "9814094d328f1f31bdf8c9a5165c0a6f02feecb7"
+
+  - project: "alexwu1984/RenderDocInlineHook"
+    remote: "inlinehook-alexwu"
+    repository: "https://github.com/alexwu1984/RenderDocInlineHook"
+    upstream_branch: "main"
+    local_branch: null
+    priority: reference
+    status: old-inlinehook
+    fetched: false
+    head: "9995cc70598109a2aca9814adb1bc01fb6856e3a"
+
+  - project: "deviljz/RenderDocInlineHook"
+    remote: "inlinehook-deviljz"
+    repository: "https://github.com/deviljz/RenderDocInlineHook"
+    upstream_branch: "main"
+    local_branch: null
+    priority: reference
+    status: renamed-old-inlinehook
+    fetched: false
+    head: "cab23dc2c202cfa33ace66de5a7013ba6937b7d4"
