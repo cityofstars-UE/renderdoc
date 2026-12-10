@@ -18,7 +18,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "1a764693f26fee4076d784ec66469713a3d6dc7d"
+    upstream_head: "1a764693f26fee4076d784ec66469713a3d6dc7d"
+    remote_head: "1a764693f26fee4076d784ec66469713a3d6dc7d"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -28,7 +30,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "1909a0c516cff4ac5cf35418451b3b8bfc149662"
+    upstream_head: "1909a0c516cff4ac5cf35418451b3b8bfc149662"
+    remote_head: "1d2ecf8b5d1667a955303a87652187fa75edd228"
+    mirror_mode: "workflow-pinned-snapshot"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -38,7 +42,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "775f08d2057dd9ba35b4110e4c7026afefa61569"
+    upstream_head: "775f08d2057dd9ba35b4110e4c7026afefa61569"
+    remote_head: "775f08d2057dd9ba35b4110e4c7026afefa61569"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -48,7 +54,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "b926fccd36567b09889ac2639f02650bcbca50d6"
+    upstream_head: "b926fccd36567b09889ac2639f02650bcbca50d6"
+    remote_head: "2de0a033724b72384c2d9534d8bfcae8b52434a1"
+    mirror_mode: "workflow-pinned-snapshot"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -58,7 +66,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "1641783fe911b3f0d67f41df194022f4e38295ac"
+    upstream_head: "1641783fe911b3f0d67f41df194022f4e38295ac"
+    remote_head: "1641783fe911b3f0d67f41df194022f4e38295ac"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -68,7 +78,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "002586464a4ab5746afab882a02345c62175e274"
+    upstream_head: "002586464a4ab5746afab882a02345c62175e274"
+    remote_head: "002586464a4ab5746afab882a02345c62175e274"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -78,7 +90,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "c4a480ceb0458a1992bb21e4382723b8a1494205"
+    upstream_head: "c4a480ceb0458a1992bb21e4382723b8a1494205"
+    remote_head: "c4a480ceb0458a1992bb21e4382723b8a1494205"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -88,7 +102,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "408e9f5a3343599e68b44e4f9106cd1a92822a88"
+    upstream_head: "408e9f5a3343599e68b44e4f9106cd1a92822a88"
+    remote_head: "9b82aee93aff90e7a28219dd35fbb9fe37faef40"
+    mirror_mode: "workflow-pinned-snapshot"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -98,7 +114,9 @@ branches:
     priority: reference
     status: superseded
     fetched: false
-    head: "173d9afb7bd9e1d2cf682160bc6bc04b4478fedb"
+    upstream_head: "173d9afb7bd9e1d2cf682160bc6bc04b4478fedb"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -108,7 +126,9 @@ branches:
     priority: reference
     status: historical
     fetched: false
-    head: "5f510a18b680965c5e8468af07aa1865f1898dd0"
+    upstream_head: "5f510a18b680965c5e8468af07aa1865f1898dd0"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -118,7 +138,9 @@ branches:
     priority: reference
     status: historical
     fetched: false
-    head: "357fa9d09d1d509d24e648c96d2095276b6d2393"
+    upstream_head: "357fa9d09d1d509d24e648c96d2095276b6d2393"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -128,7 +150,9 @@ branches:
     priority: reference
     status: tooling-reference
     fetched: false
-    head: "23446c8f6a915a831674c84d7b235ac10ca2220c"
+    upstream_head: "23446c8f6a915a831674c84d7b235ac10ca2220c"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -138,7 +162,9 @@ branches:
     priority: reference
     status: unrelated-scene-research
     fetched: false
-    head: "9ff4e97163fb1e6fb0725abdd2ad4512b174cbd0"
+    upstream_head: "9ff4e97163fb1e6fb0725abdd2ad4512b174cbd0"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebugger"
     remote: "tinecma"
@@ -148,7 +174,9 @@ branches:
     priority: reference
     status: unrelated-scene-research
     fetched: false
-    head: "9b0fc079779a2c164a8c3fa53c154d57dd49a1af"
+    upstream_head: "9b0fc079779a2c164a8c3fa53c154d57dd49a1af"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -158,7 +186,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "417cbfd30aa358147be6f2cb470647e0e7bc41be"
+    upstream_head: "417cbfd30aa358147be6f2cb470647e0e7bc41be"
+    remote_head: "417cbfd30aa358147be6f2cb470647e0e7bc41be"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -168,7 +198,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "0215c9f84716b5f3edfb6b3759d9e39260537556"
+    upstream_head: "0215c9f84716b5f3edfb6b3759d9e39260537556"
+    remote_head: "0215c9f84716b5f3edfb6b3759d9e39260537556"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -178,7 +210,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "2f2fd6269940be8ab8e5d278896d145dd379120f"
+    upstream_head: "2f2fd6269940be8ab8e5d278896d145dd379120f"
+    remote_head: "2f2fd6269940be8ab8e5d278896d145dd379120f"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -188,7 +222,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "b35d42d44f46ab8f054bcb226688e2be3963230a"
+    upstream_head: "b35d42d44f46ab8f054bcb226688e2be3963230a"
+    remote_head: "b35d42d44f46ab8f054bcb226688e2be3963230a"
+    mirror_mode: "exact"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -198,7 +234,9 @@ branches:
     priority: reference
     status: historical-toolset
     fetched: false
-    head: "46f47a211e3ea266fa5d73d412bfad713efb1831"
+    upstream_head: "46f47a211e3ea266fa5d73d412bfad713efb1831"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -208,7 +246,9 @@ branches:
     priority: reference
     status: historical-import
     fetched: false
-    head: "f84dac2444c7d4ae12360d1656f09c5a3b539b15"
+    upstream_head: "f84dac2444c7d4ae12360d1656f09c5a3b539b15"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Tinenc/GraphicsDebuggerRdcTools"
     remote: "tinecma-tools"
@@ -218,7 +258,9 @@ branches:
     priority: reference
     status: high-risk-isolated
     fetched: false
-    head: "a59a61e37330d0a1ef15e515f4bce8ef273e221b"
+    upstream_head: "a59a61e37330d0a1ef15e515f4bce8ef273e221b"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "LesFloraison/RenderDuck"
     remote: "renderduck"
@@ -228,7 +270,9 @@ branches:
     priority: 1
     status: active
     fetched: true
-    head: "9f90732e80214ca4e6d751481821232233cc4388"
+    upstream_head: "9f90732e80214ca4e6d751481821232233cc4388"
+    remote_head: "9f90732e80214ca4e6d751481821232233cc4388"
+    mirror_mode: "exact"
 
   - project: "WhiteLeer/my-renderdoc"
     remote: "whiteleer"
@@ -238,7 +282,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "b97d6f9b22964b0661dc3eebe4c521ec7c56a3c5"
+    upstream_head: "b97d6f9b22964b0661dc3eebe4c521ec7c56a3c5"
+    remote_head: "b97d6f9b22964b0661dc3eebe4c521ec7c56a3c5"
+    mirror_mode: "exact"
 
   - project: "WhiteLeer/my-renderdoc"
     remote: "whiteleer"
@@ -248,7 +294,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "e551c59cb0ac626d0b053bd02eee7b4e67cc3458"
+    upstream_head: "e551c59cb0ac626d0b053bd02eee7b4e67cc3458"
+    remote_head: "e551c59cb0ac626d0b053bd02eee7b4e67cc3458"
+    mirror_mode: "exact"
 
   - project: "WhiteLeer/my-renderdoc"
     remote: "whiteleer"
@@ -258,7 +306,9 @@ branches:
     priority: reference
     status: clean-baseline
     fetched: false
-    head: "a5aaf487f08b81acbabfac16fcaf5477bc6eb82f"
+    upstream_head: "a5aaf487f08b81acbabfac16fcaf5477bc6eb82f"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "butteruni/renderdoc"
     remote: "butteruni"
@@ -268,7 +318,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "1e8be51a576d9ce5d2967cc8262ce1528aca54a5"
+    upstream_head: "1e8be51a576d9ce5d2967cc8262ce1528aca54a5"
+    remote_head: "1e8be51a576d9ce5d2967cc8262ce1528aca54a5"
+    mirror_mode: "exact"
 
   - project: "butteruni/renderdoc"
     remote: "butteruni"
@@ -278,7 +330,9 @@ branches:
     priority: 2
     status: active
     fetched: true
-    head: "1e0477760af5c2ad5e36afb752f68a6eaf3e1730"
+    upstream_head: "1e0477760af5c2ad5e36afb752f68a6eaf3e1730"
+    remote_head: "1e0477760af5c2ad5e36afb752f68a6eaf3e1730"
+    mirror_mode: "exact"
 
   - project: "butteruni/renderdoc"
     remote: "butteruni"
@@ -288,7 +342,9 @@ branches:
     priority: reference
     status: historical-baseline
     fetched: false
-    head: "76cc0c3b29cb228ae913b7be7e2247601ee21d22"
+    upstream_head: "76cc0c3b29cb228ae913b7be7e2247601ee21d22"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "Salomelly03/RenderDoc-Hack"
     remote: "salomelly"
@@ -298,7 +354,9 @@ branches:
     priority: reference
     status: documentation-only
     fetched: false
-    head: "9814094d328f1f31bdf8c9a5165c0a6f02feecb7"
+    upstream_head: "9814094d328f1f31bdf8c9a5165c0a6f02feecb7"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "alexwu1984/RenderDocInlineHook"
     remote: "inlinehook-alexwu"
@@ -308,7 +366,9 @@ branches:
     priority: reference
     status: old-inlinehook
     fetched: false
-    head: "9995cc70598109a2aca9814adb1bc01fb6856e3a"
+    upstream_head: "9995cc70598109a2aca9814adb1bc01fb6856e3a"
+    remote_head: null
+    mirror_mode: "reference-only"
 
   - project: "deviljz/RenderDocInlineHook"
     remote: "inlinehook-deviljz"
@@ -318,4 +378,6 @@ branches:
     priority: reference
     status: renamed-old-inlinehook
     fetched: false
-    head: "cab23dc2c202cfa33ace66de5a7013ba6937b7d4"
+    upstream_head: "cab23dc2c202cfa33ace66de5a7013ba6937b7d4"
+    remote_head: null
+    mirror_mode: "reference-only"

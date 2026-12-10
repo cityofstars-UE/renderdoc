@@ -27,3 +27,6 @@ It intentionally contains documentation only. The official `v1.x` branch and all
 ## Notes
 
 The `track/*` branches are independent snapshots of incompatible upstream histories. Do not merge them into one another or into `v1.x` without a deliberate port.
+## Large-branch mirror note
+
+`track/tinecma-steam-cod`, `track/tinecma-df`, and `track/tinecma-arena-breakout` are filtered snapshot branches. Their source files match the recorded upstream trees except `.github/workflows`, which is pinned to the target `v1.x` tree because `GITHUB_TOKEN` cannot create or update workflow files. `manifest.yaml` records both `upstream_head` and the synthetic `remote_head`.
