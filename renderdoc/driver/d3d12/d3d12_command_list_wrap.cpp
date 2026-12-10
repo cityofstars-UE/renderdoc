@@ -30,6 +30,8 @@
 #include "d3d12_command_queue.h"
 #include "d3d12_debug.h"
 #include "d3d12_replay.h"
+#include "d3d12_replay_clear.h"
+#include "d3d12_api_monitor.h"
 
 RDOC_EXTERN_CONFIG(bool, D3D12_Debug_RT_Auditing);
 
@@ -214,6 +216,15 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Reset(SerialiserType &ser,
         }
       }
 
+      bool reusedPrepared = false;
+      ID3D12GraphicsCommandListX *preparedList = NULL;
+
+      if(rerecord && !partial)
+      {
+        preparedList = m_Cmd->BeginPreparedCommandList(BakedCommandList, CommandList, type,
+                                                       pInitialState, reusedPrepared);
+      }
+
       {
         ID3D12GraphicsCommandList *listptr = NULL;
         HRESULT hr =
@@ -230,7 +241,7 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Reset(SerialiserType &ser,
         // this is a safe upcast because it's a wrapped object
         ID3D12GraphicsCommandListX *list = (ID3D12GraphicsCommandListX *)listptr;
 
-        if(rerecord)
+        if(rerecord && preparedList == NULL)
         {
           // we store under both baked and non baked ID.
           // The baked ID is the 'real' entry, the non baked is simply so it
@@ -249,8 +260,11 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Reset(SerialiserType &ser,
           list->Close();
         }
 
-        // always create a version of this list even if we're not re-recording, so the serialisation
-        // has an object to find
+        // Always retain a wrapper with the captured baked ID for command and queue-submit
+        // deserialisation. Prepared lists have an independent internal ID and cannot replace this
+        // identity object: without it ReplaceResource(parent, baked) fails after the previous
+        // replay's wrappers are released. The prepared native list stays in m_RerecordCmds while
+        // this closed, empty placeholder has the normal per-replay lifetime.
         m_Cmd->m_RerecordCmdList.push_back(list);
       }
 
@@ -286,6 +300,8 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Reset(SerialiserType &ser,
           m_Cmd->m_BakedCmdListInfo[BakedCommandList].curEventID = 0;
       m_Cmd->m_BakedCmdListInfo[CommandList].barriers.clear();
       m_Cmd->m_BakedCmdListInfo[BakedCommandList].barriers.clear();
+
+      m_Cmd->PrepareFullReplayCompanion(BakedCommandList, CommandList, pInitialState);
     }
     else
     {
@@ -345,6 +361,18 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Reset(SerialiserType &ser,
 
         m_Cmd->m_BakedCmdListInfo[BakedCommandList].beginChunk =
             uint32_t(m_Cmd->m_StructuredFile->chunks.size() - 1);
+
+        // Prepared replay is deliberately restricted to standalone DIRECT lists. The frame-reader
+        // scan will clear this bit if Reset..Close is not contiguous or contains a command with
+        // replay-time transient/callback requirements.
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].preparedReplaySafe =
+            (type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].preparedReplayBegin = 0;
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].preparedReplayEnd = 0;
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].checkpointQueries.clear();
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].checkpointBarriers.clear();
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].replayClearUnsafeBarriers.clear();
+        m_Cmd->m_BakedCmdListInfo[BakedCommandList].checkpointChunks.clear();
 
         // reset state
         D3D12RenderState &state = m_Cmd->m_BakedCmdListInfo[BakedCommandList].state;
@@ -430,6 +458,7 @@ HRESULT WrappedID3D12GraphicsCommandList::ResetInternal(ID3D12CommandAllocator *
 
     m_ListRecord->cmdInfo->allocRecord = GetRecord(pAllocator);
     m_ListRecord->cmdInfo->alloc = m_ListRecord->cmdInfo->allocRecord->cmdInfo->alloc;
+    m_ListRecord->cmdInfo->placedOps.clear();
 
     {
       CACHE_THREAD_SERIALISER();
@@ -471,63 +500,137 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ResourceBarrier(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsLoading(m_State))
     {
-      bool loading = IsLoading(m_State);
-      if(!loading)
-        pCommandList = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
-
-      rdcarray<D3D12_RESOURCE_BARRIER> filtered;
+      for(UINT i = 0; i < NumBarriers; i++)
       {
-        filtered.reserve(NumBarriers);
-
-        // non-transition barriers allow NULLs, but for transition barriers filter out any that
-        // reference the NULL resource - this means the resource wasn't used elsewhere so was
-        // discarded from the capture
-        for(UINT i = 0; i < NumBarriers; i++)
+        const D3D12_RESOURCE_BARRIER &barrier = pBarriers[i];
+        if(!BakedCmdListInfo::IsReplayClearBarrierReadFree(barrier.Type, barrier.Flags))
         {
-          if(pBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
-             pBarriers[i].Transition.pResource)
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          if(info.replayClearUnsafeBarriers.empty() ||
+             info.replayClearUnsafeBarriers.back() != info.curEventID)
+            info.replayClearUnsafeBarriers.push_back(info.curEventID);
+        }
+        if(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+           (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barrier.Transition.pResource))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::CheckpointBarrierOp op;
+          op.relativeEvent = info.curEventID;
+          op.type = barrier.Type;
+          op.flags = barrier.Flags;
+          if(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
           {
-            filtered.push_back(pBarriers[i]);
-
-            // unwrap it
-            D3D12_RESOURCE_BARRIER &b = filtered.back();
-
-            ID3D12Resource *res1 = NULL, *res2 = NULL;
-
-            if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            op.before = GetResID(barrier.Aliasing.pResourceBefore);
+            op.after = GetResID(barrier.Aliasing.pResourceAfter);
+          }
+          else
+          {
+            op.before = GetResID(barrier.Transition.pResource);
+            op.subresource = barrier.Transition.Subresource;
+            op.stateBefore = barrier.Transition.StateBefore;
+            op.stateAfter = barrier.Transition.StateAfter;
+          }
+          if(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING ||
+             barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE)
+            info.checkpointBarriers.push_back(op);
+          if(info.replayTypedBarriersComplete)
+          {
+            if(info.replayTypedBarriers.size() >= 65536)
             {
-              res1 = b.Transition.pResource;
-              b.Transition.pResource = Unwrap(b.Transition.pResource);
+              info.replayTypedBarriersComplete = false;
+              info.replayTypedBarriers.clear();
             }
-            else if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
-            {
-              res1 = b.Aliasing.pResourceBefore;
-              res2 = b.Aliasing.pResourceAfter;
-              b.Aliasing.pResourceBefore = Unwrap(b.Aliasing.pResourceBefore);
-              b.Aliasing.pResourceAfter = Unwrap(b.Aliasing.pResourceAfter);
-            }
-            else if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
-            {
-              res1 = b.UAV.pResource;
-              b.UAV.pResource = Unwrap(b.UAV.pResource);
-            }
+            else
+              info.replayTypedBarriers.push_back(op);
+          }
+        }
+        if(pBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        {
+          // Aliasing and UAV barriers can depend on ordering which is not represented by a single
+          // command-list-local state vector. Keep those lists on the original replay path.
+          m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].preparedReplaySafe = false;
+        }
+      }
+    }
 
-            if(loading && (res1 || res2))
+    rdcarray<D3D12_RESOURCE_BARRIER> filtered;
+    {
+      filtered.reserve(NumBarriers);
+
+      // non-transition barriers allow NULLs, but for transition barriers filter out any that
+      // reference the NULL resource - this means the resource wasn't used elsewhere so was
+      // discarded from the capture
+      for(UINT i = 0; i < NumBarriers; i++)
+      {
+        if(pBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+           pBarriers[i].Transition.pResource)
+        {
+          filtered.push_back(pBarriers[i]);
+
+          // unwrap it
+          D3D12_RESOURCE_BARRIER &b = filtered.back();
+
+          ID3D12Resource *res1 = NULL, *res2 = NULL;
+
+          if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+          {
+            res1 = b.Transition.pResource;
+            b.Transition.pResource = Unwrap(b.Transition.pResource);
+          }
+          else if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+          {
+            res1 = b.Aliasing.pResourceBefore;
+            res2 = b.Aliasing.pResourceAfter;
+            b.Aliasing.pResourceBefore = Unwrap(b.Aliasing.pResourceBefore);
+            b.Aliasing.pResourceAfter = Unwrap(b.Aliasing.pResourceAfter);
+          }
+          else if(b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+          {
+            res1 = b.UAV.pResource;
+            b.UAV.pResource = Unwrap(b.UAV.pResource);
+          }
+
+          if(IsLoading(m_State) && (res1 || res2))
+          {
+            D3D12EventNode &eventNode = m_Cmd->m_LoadingEventNode;
+
+            if(res1)
             {
-              if(res1)
-                m_Cmd->AddEventResourceUsage(GetResID(res1), ResourceUsage::Barrier);
-              if(res2)
-                m_Cmd->AddEventResourceUsage(GetResID(res2), ResourceUsage::Barrier);
+              eventNode.resourceUsage.push_back(make_rdcpair(GetResID(res1), ResourceUsage::Barrier));
+            }
+            if(res2)
+            {
+              eventNode.resourceUsage.push_back(make_rdcpair(GetResID(res2), ResourceUsage::Barrier));
             }
           }
         }
       }
+    }
 
+    if(IsActiveReplaying(m_State))
+    {
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        pCommandList = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        if(!filtered.empty())
+          Unwrap(pCommandList)->ResourceBarrier((UINT)filtered.size(), &filtered[0]);
+      }
+      else
+      {
+        pCommandList = NULL;
+      }
+    }
+    else
+    {
       if(!filtered.empty())
         Unwrap(pCommandList)->ResourceBarrier((UINT)filtered.size(), &filtered[0]);
+    }
 
+    if(pCommandList)
+    {
       ResourceId cmd = GetResID(pCommandList);
 
       for(UINT i = 0; i < NumBarriers; i++)
@@ -571,6 +674,26 @@ void WrappedID3D12GraphicsCommandList::ResourceBarrier(UINT NumBarriers,
 
   SERIALISE_TIME_CALL(m_pList->ResourceBarrier(NumBarriers, barriers));
 
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive() && NumBarriers > 0)
+  {
+    ResourceId *resIds = new ResourceId[NumBarriers];
+    for(UINT i = 0; i < NumBarriers; i++)
+    {
+      if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && pBarriers[i].Transition.pResource)
+        resIds[i] = GetResID(pBarriers[i].Transition.pResource);
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && pBarriers[i].UAV.pResource)
+        resIds[i] = GetResID(pBarriers[i].UAV.pResource);
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && pBarriers[i].Aliasing.pResourceAfter)
+        resIds[i] = GetResID(pBarriers[i].Aliasing.pResourceAfter);
+      else
+        resIds[i] = ResourceId();
+    }
+    D3D12ApiMonitor::OnResourceBarrier(NumBarriers, resIds);
+    delete[] resIds;
+  }
+#endif
+
   if(IsCaptureMode(m_State))
   {
     CACHE_THREAD_SERIALISER();
@@ -580,6 +703,24 @@ void WrappedID3D12GraphicsCommandList::ResourceBarrier(UINT NumBarriers,
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
 
     m_ListRecord->cmdInfo->barriers.barriers.append(pBarriers, NumBarriers);
+    for(UINT i = 0; i < NumBarriers; i++)
+    {
+      if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+      {
+        RecordPlacedResourceOp(pBarriers[i].Transition.pResource);
+      }
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+      {
+        if(pBarriers[i].Aliasing.pResourceAfter)
+          RecordPlacedResourceOp(pBarriers[i].Aliasing.pResourceAfter, true);
+        else if(pBarriers[i].Aliasing.pResourceBefore)
+          RecordPlacedResourceOp(pBarriers[i].Aliasing.pResourceBefore, false);
+      }
+      else if(pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+      {
+        RecordPlacedResourceOp(pBarriers[i].UAV.pResource);
+      }
+    }
   }
 }
 
@@ -681,18 +822,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_IASetPrimitiveTopology(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->IASetPrimitiveTopology(PrimitiveTopology);
 
-      Unwrap(list)->IASetPrimitiveTopology(PrimitiveTopology);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->IASetPrimitiveTopology(PrimitiveTopology);
+
       stateUpdate = true;
     }
 
@@ -739,18 +885,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_RSSetViewports(SerialiserType &
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->RSSetViewports(NumViewports, pViewports);
 
-      Unwrap(list)->RSSetViewports(NumViewports, pViewports);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->RSSetViewports(NumViewports, pViewports);
+
       stateUpdate = true;
     }
 
@@ -801,18 +952,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_RSSetScissorRects(SerialiserTyp
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->RSSetScissorRects(NumRects, pRects);
 
-      Unwrap(list)->RSSetScissorRects(NumRects, pRects);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->RSSetScissorRects(NumRects, pRects);
+
       stateUpdate = true;
     }
 
@@ -861,18 +1017,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_OMSetBlendFactor(SerialiserType
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->OMSetBlendFactor(BlendFactor);
 
-      Unwrap(list)->OMSetBlendFactor(BlendFactor);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->OMSetBlendFactor(BlendFactor);
+
       stateUpdate = true;
     }
 
@@ -913,18 +1074,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_OMSetStencilRef(SerialiserType 
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->OMSetStencilRef(StencilRef);
 
-      Unwrap(list)->OMSetStencilRef(StencilRef);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->OMSetStencilRef(StencilRef);
+
       stateUpdate = true;
     }
 
@@ -979,18 +1145,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetDescriptorHeaps(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetDescriptorHeaps(NumDescriptorHeaps, heaps.data());
 
-      Unwrap(list)->SetDescriptorHeaps(NumDescriptorHeaps, heaps.data());
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetDescriptorHeaps(NumDescriptorHeaps, heaps.data());
+
       stateUpdate = true;
     }
 
@@ -1046,18 +1218,25 @@ bool WrappedID3D12GraphicsCommandList::Serialise_IASetIndexBuffer(SerialiserType
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->IASetIndexBuffer(pView);
 
-      Unwrap(list)->IASetIndexBuffer(pView);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      ID3D12GraphicsCommandList *list = pCommandList;
+
+      list->IASetIndexBuffer(pView);
+
       stateUpdate = true;
     }
 
@@ -1119,18 +1298,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_IASetVertexBuffers(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->IASetVertexBuffers(StartSlot, NumViews, pViews);
 
-      Unwrap(list)->IASetVertexBuffers(StartSlot, NumViews, pViews);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->IASetVertexBuffers(StartSlot, NumViews, pViews);
+
       stateUpdate = true;
     }
 
@@ -1192,18 +1377,23 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SOSetTargets(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->SOSetTargets(StartSlot, NumViews, pViews);
 
-      Unwrap(list)->SOSetTargets(StartSlot, NumViews, pViews);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SOSetTargets(StartSlot, NumViews, pViews);
+
       stateUpdate = true;
     }
 
@@ -1266,18 +1456,25 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetPipelineState(SerialiserType
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        if(Unwrap(pPipelineState))
+          Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))->SetPipelineState(Unwrap(pPipelineState));
 
-      Unwrap(list)->SetPipelineState(Unwrap(pPipelineState));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      if(Unwrap(pPipelineState))
+        Unwrap(pCommandList)->SetPipelineState(Unwrap(pPipelineState));
+
       stateUpdate = true;
     }
 
@@ -1443,19 +1640,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_OMSetRenderTargets(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->OMSetRenderTargets((UINT)unwrappedRTs.size(), unwrappedRTs.data(), FALSE,
+                                 unwrappedDSV.ptr ? &unwrappedDSV : NULL);
 
-      Unwrap(list)->OMSetRenderTargets((UINT)unwrappedRTs.size(), unwrappedRTs.data(), FALSE,
-                                       unwrappedDSV.ptr ? &unwrappedDSV : NULL);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)
+          ->OMSetRenderTargets((UINT)unwrappedRTs.size(), unwrappedRTs.data(), FALSE,
+                               unwrappedDSV.ptr ? &unwrappedDSV : NULL);
+
       stateUpdate = true;
     }
 
@@ -1504,6 +1709,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
       {
         m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+        RecordPlacedResourceOpById(desc->GetResResourceId());
         desc++;
       }
     }
@@ -1514,6 +1720,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
         D3D12Descriptor *desc = GetWrapped(pRenderTargetDescriptors[i]);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
         m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+        RecordPlacedResourceOpById(desc->GetResResourceId());
       }
     }
 
@@ -1522,6 +1729,7 @@ void WrappedID3D12GraphicsCommandList::OMSetRenderTargets(
       D3D12Descriptor *desc = GetWrapped(*pDepthStencilDescriptor);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -1546,18 +1754,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRootSignature(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRootSignature(Unwrap(pRootSignature));
 
-      Unwrap(list)->SetComputeRootSignature(Unwrap(pRootSignature));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetComputeRootSignature(Unwrap(pRootSignature));
+
       stateUpdate = true;
     }
 
@@ -1627,18 +1841,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRootDescriptorTable(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
 
-      Unwrap(list)->SetComputeRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetComputeRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
+
       stateUpdate = true;
     }
 
@@ -1736,18 +1956,25 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRoot32BitConstant(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 
-      Unwrap(list)->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)
+          ->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+
       stateUpdate = true;
     }
 
@@ -1810,19 +2037,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRoot32BitConstants(
     UINT dummyData;
     // nVidia driver crashes if pSrcData is NULL even with Num32BitValuesToSet = 0
     const UINT *pValidSrcData = (Num32BitValuesToSet > 0) ? pSrcData : &dummyData;
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pValidSrcData,
+                                           DestOffsetIn32BitValues);
 
-      Unwrap(list)->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet,
-                                                 pValidSrcData, DestOffsetIn32BitValues);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)
+          ->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pValidSrcData,
+                                         DestOffsetIn32BitValues);
+
       stateUpdate = true;
     }
 
@@ -1892,18 +2127,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRootConstantBufferVie
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRootConstantBufferView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetComputeRootConstantBufferView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetComputeRootConstantBufferView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -1971,18 +2212,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRootShaderResourceVie
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRootShaderResourceView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetComputeRootShaderResourceView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetComputeRootShaderResourceView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -2050,18 +2297,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetComputeRootUnorderedAccessVi
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetComputeRootUnorderedAccessView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetComputeRootUnorderedAccessView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetComputeRootUnorderedAccessView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -2124,18 +2377,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRootSignature(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRootSignature(Unwrap(pRootSignature));
 
-      Unwrap(list)->SetGraphicsRootSignature(Unwrap(pRootSignature));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetGraphicsRootSignature(Unwrap(pRootSignature));
+
       stateUpdate = true;
     }
 
@@ -2194,18 +2453,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRootDescriptorTable(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
 
-      Unwrap(list)->SetGraphicsRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetGraphicsRootDescriptorTable(RootParameterIndex, Unwrap(BaseDescriptor));
+
       stateUpdate = true;
     }
 
@@ -2295,19 +2560,25 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRoot32BitConstant(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 
-      Unwrap(list)->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData,
-                                                 DestOffsetIn32BitValues);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)
+          ->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+
       stateUpdate = true;
     }
 
@@ -2364,19 +2635,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRoot32BitConstants(
     UINT dummyData;
     // nVidia driver crashes if pSrcData is NULL even with Num32BitValuesToSet = 0
     const UINT *pValidSrcData = (Num32BitValuesToSet > 0) ? pSrcData : &dummyData;
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pValidSrcData,
+                                            DestOffsetIn32BitValues);
 
-      Unwrap(list)->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet,
-                                                  pValidSrcData, DestOffsetIn32BitValues);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)
+          ->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pValidSrcData,
+                                          DestOffsetIn32BitValues);
+
       stateUpdate = true;
     }
 
@@ -2440,18 +2719,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRootConstantBufferVi
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRootConstantBufferView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetGraphicsRootConstantBufferView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetGraphicsRootConstantBufferView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -2513,18 +2798,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRootShaderResourceVi
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRootShaderResourceView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetGraphicsRootShaderResourceView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetGraphicsRootShaderResourceView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -2586,18 +2877,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetGraphicsRootUnorderedAccessV
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->SetGraphicsRootUnorderedAccessView(RootParameterIndex, BufferLocation);
 
-      Unwrap(list)->SetGraphicsRootUnorderedAccessView(RootParameterIndex, BufferLocation);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap(pCommandList)->SetGraphicsRootUnorderedAccessView(RootParameterIndex, BufferLocation);
+
       stateUpdate = true;
     }
 
@@ -2672,6 +2969,12 @@ bool WrappedID3D12GraphicsCommandList::Serialise_BeginQuery(SerialiserType &ser,
     }
     else
     {
+      if(IsLoading(m_State))
+      {
+        BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+        if(!info.preparedReplayQueries.Begin(GetResID(pQueryHeap), Type, Index))
+          info.preparedReplaySafe = false;
+      }
       Unwrap(pCommandList)->BeginQuery(Unwrap(pQueryHeap), Type, Index);
     }
   }
@@ -2734,6 +3037,15 @@ bool WrappedID3D12GraphicsCommandList::Serialise_EndQuery(SerialiserType &ser,
     }
     else
     {
+      if(IsLoading(m_State))
+      {
+        BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+        const bool completed = info.preparedReplayQueries.End(GetResID(pQueryHeap), Type, Index);
+        if(!completed)
+          info.preparedReplaySafe = false;
+        info.checkpointQueries.push_back(
+            {GetResID(pQueryHeap), Index, 1, info.curEventID, false, Type, completed});
+      }
       Unwrap(pCommandList)->EndQuery(Unwrap(pQueryHeap), Type, Index);
 
       // during replay store which queries are issued in the capture itself, so we know which ones
@@ -2805,11 +3117,18 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ResolveQueryData(
         // stored buffer
         queryHeap->ResolveValidQueryData(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID), Type,
                                          StartIndex, NumQueries, pDestinationBuffer,
-                                         AlignedDestinationBufferOffset);
+                                         AlignedDestinationBufferOffset, m_Cmd->m_LastCmdListID,
+                                         m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].curEventID);
       }
     }
     else
     {
+      if(IsLoading(m_State))
+      {
+        BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+        info.checkpointQueries.push_back(
+            {GetResID(pQueryHeap), StartIndex, NumQueries, info.curEventID, true, Type});
+      }
       // don't resolve queries during load, since we can't know for certain at record time whether
       // or not a query will be valid (it could have been queried in a previous frame so not valid
       // to resolve right now, and without knowing the submission order ahead of time we can't
@@ -2847,7 +3166,8 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ResolveQueryData(
         m_Cmd->AddAction(action);
 
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(GetResID(pDestinationBuffer), ResourceUsage::ResolveDst);
+        eventNode.resourceUsage.push_back(
+            make_rdcpair(GetResID(pDestinationBuffer), ResourceUsage::ResolveDst));
       }
     }
   }
@@ -2974,27 +3294,29 @@ bool WrappedID3D12GraphicsCommandList::Serialise_SetMarker(SerialiserType &ser, 
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      D3D12MarkerRegion::Set(list, MarkerText);
-
-      if(loading)
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
-        ActionDescription action;
-        action.customName = MarkerText.empty() ? "<empty>" : MarkerText;
-        if(Color != 0)
-        {
-          action.markerColor = DecodePIXColor(Color);
-        }
-        action.flags |= ActionFlags::SetMarker;
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
 
-        m_Cmd->AddEvent();
-        m_Cmd->AddAction(action);
+        D3D12MarkerRegion::Set(list, MarkerText);
       }
+    }
+    else
+    {
+      D3D12MarkerRegion::Set(pCommandList, MarkerText);
+
+      ActionDescription action;
+      action.customName = MarkerText.empty() ? "<empty>" : MarkerText;
+      if(Color != 0)
+      {
+        action.markerColor = DecodePIXColor(Color);
+      }
+      action.flags |= ActionFlags::SetMarker;
+
+      m_Cmd->AddEvent();
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3044,30 +3366,31 @@ bool WrappedID3D12GraphicsCommandList::Serialise_BeginEvent(SerialiserType &ser,
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
 
-      if(!loading)
         m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].markerCount++;
 
-      D3D12MarkerRegion::Begin(list, MarkerText);
-
-      if(loading)
-      {
-        ActionDescription action;
-        action.customName = MarkerText.empty() ? "<empty>" : MarkerText;
-        if(Color != 0)
-        {
-          action.markerColor = DecodePIXColor(Color);
-        }
-        action.flags |= ActionFlags::PushMarker;
-
-        m_Cmd->AddEvent();
-        m_Cmd->AddAction(action);
+        D3D12MarkerRegion::Begin(list, MarkerText);
       }
+    }
+    else
+    {
+      D3D12MarkerRegion::Begin(pCommandList, MarkerText);
+
+      ActionDescription action;
+      action.customName = MarkerText.empty() ? "<empty>" : MarkerText;
+      if(Color != 0)
+      {
+        action.markerColor = DecodePIXColor(Color);
+      }
+      action.flags |= ActionFlags::PushMarker;
+
+      m_Cmd->AddEvent();
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3105,28 +3428,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_EndEvent(SerialiserType &ser)
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      if(!loading)
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
         int &markerCount = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].markerCount;
         markerCount = RDCMAX(0, markerCount - 1);
+
+        D3D12MarkerRegion::End(list);
       }
+    }
+    else
+    {
+      D3D12MarkerRegion::End(pCommandList);
 
-      D3D12MarkerRegion::End(list);
+      ActionDescription action;
+      action.flags = ActionFlags::PopMarker;
 
-      if(loading)
-      {
-        ActionDescription action;
-        action.flags = ActionFlags::PopMarker;
-
-        m_Cmd->AddEvent();
-        m_Cmd->AddAction(action);
-      }
+      m_Cmd->AddEvent();
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3211,36 +3533,41 @@ bool WrappedID3D12GraphicsCommandList::Serialise_DrawInstanced(SerialiserType &s
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Drawcall) : 0;
-      Unwrap(list)->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation,
-                                  StartInstanceLocation);
-      if(eventId && m_Cmd->m_ActionCallback->PostDraw(eventId, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Drawcall);
         Unwrap(list)->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation,
                                     StartInstanceLocation);
-        m_Cmd->m_ActionCallback->PostRedraw(eventId, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostDraw(eventId, list))
+        {
+          Unwrap(list)->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation,
+                                      StartInstanceLocation);
+          m_Cmd->m_ActionCallback->PostRedraw(eventId, list);
+        }
       }
-      if(loading)
-      {
-        m_Cmd->AddEvent();
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation,
+                          StartInstanceLocation);
 
-        ActionDescription action;
-        action.numIndices = VertexCountPerInstance;
-        action.numInstances = InstanceCount;
-        action.indexOffset = 0;
-        action.vertexOffset = StartVertexLocation;
-        action.instanceOffset = StartInstanceLocation;
+      m_Cmd->AddEvent();
 
-        action.flags |= ActionFlags::Drawcall | ActionFlags::Instanced;
+      ActionDescription action;
+      action.numIndices = VertexCountPerInstance;
+      action.numInstances = InstanceCount;
+      action.indexOffset = 0;
+      action.vertexOffset = StartVertexLocation;
+      action.instanceOffset = StartInstanceLocation;
 
-        m_Cmd->AddAction(action);
-      }
+      action.flags |= ActionFlags::Drawcall | ActionFlags::Instanced;
+
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3253,6 +3580,12 @@ void WrappedID3D12GraphicsCommandList::DrawInstanced(UINT VertexCountPerInstance
 {
   SERIALISE_TIME_CALL(m_pList->DrawInstanced(VertexCountPerInstance, InstanceCount,
                                              StartVertexLocation, StartInstanceLocation));
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D12ApiMonitor::OnDrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation,
+                                     StartInstanceLocation);
+#endif
 
   if(IsCaptureMode(m_State))
   {
@@ -3285,36 +3618,41 @@ bool WrappedID3D12GraphicsCommandList::Serialise_DrawIndexedInstanced(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Drawcall) : 0;
-      Unwrap(list)->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
-                                         BaseVertexLocation, StartInstanceLocation);
-      if(eventId && m_Cmd->m_ActionCallback->PostDraw(eventId, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Drawcall);
         Unwrap(list)->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
                                            BaseVertexLocation, StartInstanceLocation);
-        m_Cmd->m_ActionCallback->PostRedraw(eventId, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostDraw(eventId, list))
+        {
+          Unwrap(list)->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
+                                             BaseVertexLocation, StartInstanceLocation);
+          m_Cmd->m_ActionCallback->PostRedraw(eventId, list);
+        }
       }
-      if(loading)
-      {
-        m_Cmd->AddEvent();
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
+                                 BaseVertexLocation, StartInstanceLocation);
 
-        ActionDescription action;
-        action.numIndices = IndexCountPerInstance;
-        action.numInstances = InstanceCount;
-        action.indexOffset = StartIndexLocation;
-        action.baseVertex = BaseVertexLocation;
-        action.instanceOffset = StartInstanceLocation;
+      m_Cmd->AddEvent();
 
-        action.flags |= ActionFlags::Drawcall | ActionFlags::Instanced | ActionFlags::Indexed;
+      ActionDescription action;
+      action.numIndices = IndexCountPerInstance;
+      action.numInstances = InstanceCount;
+      action.indexOffset = StartIndexLocation;
+      action.baseVertex = BaseVertexLocation;
+      action.instanceOffset = StartInstanceLocation;
 
-        m_Cmd->AddAction(action);
-      }
+      action.flags |= ActionFlags::Drawcall | ActionFlags::Instanced | ActionFlags::Indexed;
+
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3330,6 +3668,12 @@ void WrappedID3D12GraphicsCommandList::DrawIndexedInstanced(UINT IndexCountPerIn
   SERIALISE_TIME_CALL(m_pList->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount,
                                                     StartIndexLocation, BaseVertexLocation,
                                                     StartInstanceLocation));
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D12ApiMonitor::OnDrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
+                                            BaseVertexLocation, StartInstanceLocation);
+#endif
 
   if(IsCaptureMode(m_State))
   {
@@ -3360,33 +3704,35 @@ bool WrappedID3D12GraphicsCommandList::Serialise_Dispatch(SerialiserType &ser, U
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Dispatch) : 0;
-
-      Unwrap(list)->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-      if(eventId && m_Cmd->m_ActionCallback->PostDispatch(eventId, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Dispatch);
         Unwrap(list)->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-        m_Cmd->m_ActionCallback->PostRedispatch(eventId, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostDispatch(eventId, list))
+        {
+          Unwrap(list)->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+          m_Cmd->m_ActionCallback->PostRedispatch(eventId, list);
+        }
       }
-      if(loading)
-      {
-        m_Cmd->AddEvent();
+    }
+    else
+    {
+      Unwrap(pCommandList)->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
-        ActionDescription action;
-        action.dispatchDimension[0] = ThreadGroupCountX;
-        action.dispatchDimension[1] = ThreadGroupCountY;
-        action.dispatchDimension[2] = ThreadGroupCountZ;
+      m_Cmd->AddEvent();
 
-        action.flags |= ActionFlags::Dispatch;
+      ActionDescription action;
+      action.dispatchDimension[0] = ThreadGroupCountX;
+      action.dispatchDimension[1] = ThreadGroupCountY;
+      action.dispatchDimension[2] = ThreadGroupCountZ;
 
-        m_Cmd->AddAction(action);
-      }
+      action.flags |= ActionFlags::Dispatch;
+
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3397,6 +3743,11 @@ void WrappedID3D12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX, UINT Thr
                                                 UINT ThreadGroupCountZ)
 {
   SERIALISE_TIME_CALL(m_pList->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ));
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D12ApiMonitor::OnDispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+#endif
 
   if(IsCaptureMode(m_State))
   {
@@ -3425,28 +3776,31 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ExecuteBundle(SerialiserType &s
 
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::CmdList) : 0;
-      Unwrap(list)->ExecuteBundle(Unwrap(pBundle));
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::CmdList, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::CmdList);
         Unwrap(list)->ExecuteBundle(Unwrap(pBundle));
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::CmdList, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::CmdList, list))
+        {
+          Unwrap(list)->ExecuteBundle(Unwrap(pBundle));
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::CmdList, list);
+        }
       }
-      if(loading)
-      {
-        m_Cmd->AddEvent();
+    }
+    else
+    {
+      Unwrap(pCommandList)->ExecuteBundle(Unwrap(pBundle));
 
-        ActionDescription action;
-        action.flags |= ActionFlags::CmdList;
+      m_Cmd->AddEvent();
 
-        m_Cmd->AddAction(action);
-      }
+      ActionDescription action;
+      action.flags |= ActionFlags::CmdList;
+
+      m_Cmd->AddAction(action);
     }
   }
 
@@ -3472,6 +3826,7 @@ void WrappedID3D12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *
     CmdListRecordingInfo *src = record->bakedCommands->cmdInfo;
     dst->boundDescs.append(src->boundDescs);
     dst->dirtied.insert(src->dirtied.begin(), src->dirtied.end());
+    dst->placedOps.append(src->placedOps);
 
     dst->bundles.push_back(record);
   }
@@ -3505,6 +3860,10 @@ D3D12ExecuteData WrappedID3D12GraphicsCommandList::SaveExecuteIndirectParameters
   // For variable count indirects only allocate up to one indirect command to avoid pessimistic
   // allocation if MaxCommandCount is very high but the actual action count is low.
   exec.reservedCount = pCountBuffer ? RDCMIN(1U, MaxCommandCount) : MaxCommandCount;
+  exec.sourceArgs = GetResID(pArgumentBuffer);
+  exec.sourceArgsOffset = ArgumentBufferOffset;
+  exec.sourceCount = GetResID(pCountBuffer);
+  exec.sourceCountOffset = CountBufferOffset;
   if(pCountBuffer)
   {
     exec.countBuf = buf;
@@ -3514,64 +3873,6 @@ D3D12ExecuteData WrappedID3D12GraphicsCommandList::SaveExecuteIndirectParameters
   exec.argOffs = offs + 16;
 
   return exec;
-}
-
-void WrappedID3D12GraphicsCommandList::ResetExecuteIndirectStates(ID3D12CommandSignature *pCommandSignature)
-{
-  WrappedID3D12CommandSignature *comSig = (WrappedID3D12CommandSignature *)pCommandSignature;
-
-  BakedCmdListInfo &cmdListInfo = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
-  D3D12RenderState &state = cmdListInfo.state;
-  for(const D3D12_INDIRECT_ARGUMENT_DESC &arg : comSig->sig.arguments)
-  {
-    switch(arg.Type)
-    {
-      case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
-        if(arg.VertexBuffer.Slot < state.vbuffers.size())
-          state.vbuffers[arg.VertexBuffer.Slot] = {};
-        break;
-      case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: state.ibuffer = {}; break;
-      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
-        if(arg.Constant.RootParameterIndex < state.graphics.sigelems.size())
-        {
-          for(uint32_t j = 0; j < arg.Constant.Num32BitValuesToSet; j++)
-          {
-            size_t index = j + arg.Constant.DestOffsetIn32BitValues;
-            state.graphics.sigelems[arg.Constant.RootParameterIndex].constants.resize_for_index(index);
-            state.graphics.sigelems[arg.Constant.RootParameterIndex].constants[index] = 0;
-          }
-        }
-
-        if(arg.Constant.RootParameterIndex < state.compute.sigelems.size())
-        {
-          for(uint32_t j = 0; j < arg.Constant.Num32BitValuesToSet; j++)
-          {
-            size_t index = j + arg.Constant.DestOffsetIn32BitValues;
-            state.compute.sigelems[arg.Constant.RootParameterIndex].constants.resize_for_index(index);
-            state.compute.sigelems[arg.Constant.RootParameterIndex].constants[index] = 0;
-          }
-        }
-        break;
-      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
-      case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
-      case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
-        // ConstantBufferView, ShaderResourceView and UnorderedAccessView all have one member -
-        // RootParameterIndex
-        if(arg.ConstantBufferView.RootParameterIndex < state.graphics.sigelems.size())
-        {
-          state.graphics.sigelems[arg.ConstantBufferView.RootParameterIndex].id = ResourceId();
-          state.graphics.sigelems[arg.ConstantBufferView.RootParameterIndex].offset = 0;
-        }
-
-        if(arg.ConstantBufferView.RootParameterIndex < state.compute.sigelems.size())
-        {
-          state.compute.sigelems[arg.ConstantBufferView.RootParameterIndex].id = ResourceId();
-          state.compute.sigelems[arg.ConstantBufferView.RootParameterIndex].offset = 0;
-        }
-        break;
-      default: break;
-    }
-  }
 }
 
 void WrappedID3D12GraphicsCommandList::ResetAndRecordExecuteIndirectStates(
@@ -3586,10 +3887,62 @@ void WrappedID3D12GraphicsCommandList::ResetAndRecordExecuteIndirectStates(
 
   const uint32_t numArgsPerExec = (uint32_t)comSig->sig.arguments.size();
 
-  if(m_Cmd->m_LastEventID > baseEventID + execCount * comSig->sig.arguments.size())
+  if(m_Cmd->m_LastEventID > baseEventID + execCount * comSig->sig.arguments.size() + 1)
   {
     // reset states to 0, we've replayed past this EI
-    ResetExecuteIndirectStates(pCommandSignature);
+    for(const D3D12_INDIRECT_ARGUMENT_DESC &arg : comSig->sig.arguments)
+    {
+      switch(arg.Type)
+      {
+        case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+          if(arg.VertexBuffer.Slot < state.vbuffers.size())
+            state.vbuffers[arg.VertexBuffer.Slot] = {};
+          break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: state.ibuffer = {}; break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+          if(arg.Constant.RootParameterIndex < state.graphics.sigelems.size())
+          {
+            for(uint32_t j = 0; j < arg.Constant.Num32BitValuesToSet; j++)
+            {
+              size_t index = j + arg.Constant.DestOffsetIn32BitValues;
+              state.graphics.sigelems[arg.Constant.RootParameterIndex].constants.resize_for_index(
+                  index);
+              state.graphics.sigelems[arg.Constant.RootParameterIndex].constants[index] = 0;
+            }
+          }
+
+          if(arg.Constant.RootParameterIndex < state.compute.sigelems.size())
+          {
+            for(uint32_t j = 0; j < arg.Constant.Num32BitValuesToSet; j++)
+            {
+              size_t index = j + arg.Constant.DestOffsetIn32BitValues;
+              state.compute.sigelems[arg.Constant.RootParameterIndex].constants.resize_for_index(
+                  index);
+              state.compute.sigelems[arg.Constant.RootParameterIndex].constants[index] = 0;
+            }
+          }
+          break;
+        case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+        case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+          // ConstantBufferView, ShaderResourceView and UnorderedAccessView all have one member -
+          // RootParameterIndex
+          if(arg.ConstantBufferView.RootParameterIndex < state.graphics.sigelems.size())
+          {
+            state.graphics.sigelems[arg.ConstantBufferView.RootParameterIndex].id = ResourceId();
+            state.graphics.sigelems[arg.ConstantBufferView.RootParameterIndex].offset = 0;
+          }
+
+          if(arg.ConstantBufferView.RootParameterIndex < state.compute.sigelems.size())
+          {
+            state.compute.sigelems[arg.ConstantBufferView.RootParameterIndex].id = ResourceId();
+            state.compute.sigelems[arg.ConstantBufferView.RootParameterIndex].offset = 0;
+          }
+          break;
+        default: break;
+      }
+    }
+
     return;
   }
 
@@ -3636,8 +3989,8 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
                                                                      size_t nodeIdx)
 {
   rdcarray<D3D12EventNode> &eventNodes = info.eventNodes;
-  // Take a copy because eventNodes is likely to be resized
-  const D3D12ExecuteData exec = eventNodes[nodeIdx].executeData;
+  D3D12EventNode &baseActionNode = eventNodes[nodeIdx];
+  const D3D12ExecuteData exec = baseActionNode.executeData;
 
   WrappedID3D12CommandSignature *comSig = exec.sig;
 
@@ -3654,6 +4007,15 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
       count = RDCMIN(count, *(uint32_t *)&data[0]);
   }
 
+  // Active replay uses one event extent per recorded list. A second execution cannot resize it
+  // without also invalidating the already-published EIDs for its first execution.
+  if(exec.countResolved && count != exec.reservedCount)
+  {
+    m_pDevice->ReportFatalError(RDResult(ResultCode::APIReplayFailed,
+                                         "ExecuteIndirect count changed between list executions"));
+    return;
+  }
+
   const uint32_t sigSize = (uint32_t)comSig->sig.arguments.size();
 
   D3D12_RANGE range = {0, D3D12CommandData::m_IndirectSize};
@@ -3664,7 +4026,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
     return;
 
   // patch the name for the base action
-  eventNodes[nodeIdx].action.customName =
+  baseActionNode.action.customName =
       StringFormat::Fmt("ExecuteIndirect(maxCount %u, count <%u>)", exec.maxCount, count);
 
   // move to the first actual event of the commands
@@ -3692,8 +4054,8 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
     baseChunk = m_Cmd->m_StructuredFile->chunks[eventNodes[idx].event.chunkIndex];
   }
   // this can be negative if count is 0
-  int32_t countExtraActions = count - exec.reservedCount;
-  // exec.reservedCount copies of the signature were reserved for the indirect count actions
+  const int64_t countExtraActions = int64_t(count) - exec.reservedCount;
+  // exec.reservedCount copies of the signatuire were reserved for the indirect count actions
   // if we ended up with a different number countExtraNodes will be non-zero,
   // we need to adjust and either remove the nodes we allocated (if no actions happened)
   // or clone the nodes to create more that we can then patch.
@@ -3707,19 +4069,18 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
     else if(countExtraActions > 0)
     {
       size_t baseCommandStart = idx;
-      size_t baseCommandEnd = baseCommandStart + sigSize;
-      size_t countExtraNodes = countExtraActions * sigSize;
-
       // We need to clone the signature nodes countExtraNode times
+      size_t countExtraNodes = (size_t)(countExtraActions * sigSize);
       sdFile->chunks.reserve(sdFile->chunks.size() + countExtraNodes);
       // Insert space for the new nodes
-      eventNodes.resize(eventNodes.size() + countExtraNodes);
-      // Shift the nodes after the placeholder forwards by countExtraNodes
-      for(size_t e = eventNodes.size() - 1; e >= baseCommandEnd + countExtraNodes; e--)
-        eventNodes[e] = std::move(eventNodes[e - countExtraNodes]);
+      const size_t oldSize = eventNodes.size();
+      const size_t endActionNode = idx + sigSize;
+      eventNodes.resize(oldSize + countExtraNodes);
+      std::move_backward(eventNodes.begin() + endActionNode, eventNodes.begin() + oldSize,
+                         eventNodes.end());
 
-      size_t newIdx = baseCommandEnd;
-      for(int32_t extra = 0; extra < countExtraActions; ++extra)
+      size_t newIdx = endActionNode;
+      for(int64_t extra = 0; extra < countExtraActions; ++extra)
       {
         for(uint32_t a = 0; a < sigSize; ++a)
         {
@@ -3729,6 +4090,13 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
       }
     }
   }
+
+  if(countExtraActions != 0)
+    info.ShiftReplayMetadata(uint32_t(idx + sigSize * exec.reservedCount),
+                             countExtraActions * sigSize);
+
+  eventNodes[nodeIdx].executeData.reservedCount = count;
+  eventNodes[nodeIdx].executeData.countResolved = true;
 
   size_t countNodes = eventNodes.size();
   for(uint32_t i = 0; i < count; i++)
@@ -3747,6 +4115,8 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
       }
 
       D3D12EventNode &eventNode = eventNodes[idx];
+      if(exec.countResolved)
+        eventNode.resourceUsage.clear();
       ActionDescription &curAction = eventNodes[idx].action;
 
       SDChunk *fakeChunk = new SDChunk(""_lit);
@@ -3765,7 +4135,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
         {
           case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
           {
-            const D3D12_DRAW_ARGUMENTS *args = (D3D12_DRAW_ARGUMENTS *)data;
+            D3D12_DRAW_ARGUMENTS *args = (D3D12_DRAW_ARGUMENTS *)data;
             data += sizeof(D3D12_DRAW_ARGUMENTS);
 
             curAction.drawIndex = a;
@@ -3787,7 +4157,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           }
           case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
           {
-            const D3D12_DRAW_INDEXED_ARGUMENTS *args = (D3D12_DRAW_INDEXED_ARGUMENTS *)data;
+            D3D12_DRAW_INDEXED_ARGUMENTS *args = (D3D12_DRAW_INDEXED_ARGUMENTS *)data;
             data += sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
 
             curAction.drawIndex = a;
@@ -3810,7 +4180,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           }
           case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
           {
-            const D3D12_DISPATCH_ARGUMENTS *args = (D3D12_DISPATCH_ARGUMENTS *)data;
+            D3D12_DISPATCH_ARGUMENTS *args = (D3D12_DISPATCH_ARGUMENTS *)data;
             data += sizeof(D3D12_DISPATCH_ARGUMENTS);
 
             curAction.dispatchDimension[0] = args->ThreadGroupCountX;
@@ -3830,7 +4200,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           }
           case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
           {
-            const D3D12_DISPATCH_MESH_ARGUMENTS *args = (D3D12_DISPATCH_MESH_ARGUMENTS *)data;
+            D3D12_DISPATCH_MESH_ARGUMENTS *args = (D3D12_DISPATCH_MESH_ARGUMENTS *)data;
             data += sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
 
             curAction.dispatchDimension[0] = args->ThreadGroupCountX;
@@ -3851,7 +4221,6 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           }
           case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
           {
-            // This modifies the mapped data via args
             D3D12_DISPATCH_RAYS_DESC *args = (D3D12_DISPATCH_RAYS_DESC *)data;
             data += sizeof(D3D12_DISPATCH_RAYS_DESC);
 
@@ -3891,7 +4260,7 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
           {
             size_t argSize = sizeof(uint32_t) * arg.Constant.Num32BitValuesToSet;
-            const uint32_t *data32 = (uint32_t *)data;
+            uint32_t *data32 = (uint32_t *)data;
             data += argSize;
 
             fakeChunk->name = StringFormat::Fmt("[%u] arg%u: IndirectSetRoot32BitConstants", i, a);
@@ -3919,14 +4288,12 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
 
             ResourceId id;
             uint64_t offs = 0;
-            ID3D12Resource *res = NULL;
-            if(vb->BufferLocation != 0 && vb->SizeInBytes != 0)
-            {
-              m_pDevice->GetResIDFromOrigAddr(vb->BufferLocation, id, offs);
-              res = GetResourceManager()->GetResAs<ID3D12Resource>(id);
-              RDCASSERT(res);
-            }
-            vb->BufferLocation = res ? res->GetGPUVirtualAddress() + offs : 0;
+            m_pDevice->GetResIDFromOrigAddr(vb->BufferLocation, id, offs);
+
+            ID3D12Resource *res = GetResourceManager()->GetResAs<ID3D12Resource>(id);
+            RDCASSERT(res);
+            if(res)
+              vb->BufferLocation = res->GetGPUVirtualAddress() + offs;
 
             if(arg.VertexBuffer.Slot >= state.vbuffers.size())
               state.vbuffers.resize(arg.VertexBuffer.Slot + 1);
@@ -3943,20 +4310,17 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           }
           case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
           {
-            // This modifies the mapped data via ib
             D3D12_INDEX_BUFFER_VIEW *ib = (D3D12_INDEX_BUFFER_VIEW *)data;
             data += sizeof(D3D12_INDEX_BUFFER_VIEW);
 
             ResourceId id;
             uint64_t offs = 0;
-            ID3D12Resource *res = NULL;
-            if(ib->BufferLocation != 0 && ib->SizeInBytes != 0)
-            {
-              m_pDevice->GetResIDFromOrigAddr(ib->BufferLocation, id, offs);
-              res = GetResourceManager()->GetResAs<ID3D12Resource>(id);
-              RDCASSERT(res);
-            }
-            ib->BufferLocation = res ? res->GetGPUVirtualAddress() + offs : 0;
+            m_pDevice->GetResIDFromOrigAddr(ib->BufferLocation, id, offs);
+
+            ID3D12Resource *res = GetResourceManager()->GetResAs<ID3D12Resource>(id);
+            RDCASSERT(res);
+            if(res)
+              ib->BufferLocation = res->GetGPUVirtualAddress() + offs;
 
             state.ibuffer.buf = id;
             state.ibuffer.offs = offs;
@@ -3972,7 +4336,6 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
           case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
           case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
           {
-            // This modifies the mapped data via addr
             D3D12_GPU_VIRTUAL_ADDRESS *addr = (D3D12_GPU_VIRTUAL_ADDRESS *)data;
             data += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
 
@@ -4385,11 +4748,15 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ExecuteIndirect(
         eventNode.executeData = execData;
         eventNode.hasExecuteData = true;
         cmdInfo.hasExecuteDatas = true;
+        cmdInfo.replayLastIndirectEvent = uint32_t(cmdInfo.eventNodes.size() - 1);
+        cmdInfo.replayLastIndirectSignature = comSig;
 
-        eventNode.AddResourceUsage(GetResID(pArgumentBuffer), ResourceUsage::Indirect);
+        eventNode.resourceUsage.push_back(
+            make_rdcpair(GetResID(pArgumentBuffer), ResourceUsage::Indirect));
         if(pCountBuffer)
         {
-          eventNode.AddResourceUsage(GetResID(pCountBuffer), ResourceUsage::Indirect);
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pCountBuffer), ResourceUsage::Indirect));
         }
       }
 
@@ -4440,8 +4807,6 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ExecuteIndirect(
         action.flags = ActionFlags::PopMarker;
         m_Cmd->AddAction(action);
       }
-      // the spec says that any root arguments and VB/IBs set are reset to 0
-      ResetExecuteIndirectStates(pCommandSignature);
     }
   }
 
@@ -4552,25 +4917,32 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearDepthStencilView(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId =
-          !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::ClearDepthStencil) : 0;
-      Unwrap(list)->ClearDepthStencilView(Unwrap(DepthStencilView), ClearFlags, Depth, Stencil,
-                                          NumRects, pRects);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(
-                        eventId, ActionFlags::Clear | ActionFlags::ClearDepthStencil, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId =
+            m_Cmd->HandlePreCallback(list, ActionFlags::Clear | ActionFlags::ClearDepthStencil);
         Unwrap(list)->ClearDepthStencilView(Unwrap(DepthStencilView), ClearFlags, Depth, Stencil,
                                             NumRects, pRects);
-        m_Cmd->m_ActionCallback->PostRemisc(
-            eventId, ActionFlags::Clear | ActionFlags::ClearDepthStencil, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(
+                          eventId, ActionFlags::Clear | ActionFlags::ClearDepthStencil, list))
+        {
+          Unwrap(list)->ClearDepthStencilView(Unwrap(DepthStencilView), ClearFlags, Depth, Stencil,
+                                              NumRects, pRects);
+          m_Cmd->m_ActionCallback->PostRemisc(
+              eventId, ActionFlags::Clear | ActionFlags::ClearDepthStencil, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->ClearDepthStencilView(Unwrap(DepthStencilView), ClearFlags, Depth, Stencil, NumRects,
+                                  pRects);
+
       {
         m_Cmd->AddEvent();
 
@@ -4583,8 +4955,30 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearDepthStencilView(
             Subresource(GetMipForDsv(descriptor->GetDSV()), GetSliceForDsv(descriptor->GetDSV()));
         m_Cmd->AddAction(action);
 
+        if(IsLoading(m_State))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::ReplayClearOp clear;
+          clear.resource = descriptor->GetResResourceId();
+          clear.relativeEvent = info.curEventID;
+          clear.unconditional = info.state.predication.buffer == ResourceId();
+          WrappedID3D12Resource *resource =
+              GetResourceManager()->GetResAs<WrappedID3D12Resource>(clear.resource);
+          if(resource)
+          {
+            const D3D12_RESOURCE_DESC resourceDesc = resource->GetReal()->GetDesc();
+            D3D12_FEATURE_DATA_FORMAT_INFO formatInfo = {resourceDesc.Format};
+            if(SUCCEEDED(m_pDevice->GetReal()->CheckFeatureSupport(
+                   D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo))))
+              clear.fullResource = D3D12ReplayFullDSVClear(resourceDesc, descriptor->GetDSV(),
+                                                           ClearFlags, NumRects, formatInfo.PlaneCount);
+          }
+          info.replayClearOps.push_back(clear);
+        }
+
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(descriptor->GetResResourceId(), ResourceUsage::Clear);
+        eventNode.resourceUsage.push_back(
+            make_rdcpair(descriptor->GetResResourceId(), ResourceUsage::Clear));
       }
     }
   }
@@ -4613,6 +5007,7 @@ void WrappedID3D12GraphicsCommandList::ClearDepthStencilView(
       D3D12Descriptor *desc = GetWrapped(DepthStencilView);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_Read);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -4647,22 +5042,28 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearRenderTargetView(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::ClearColor) : 0;
-      Unwrap(list)->ClearRenderTargetView(Unwrap(RenderTargetView), ColorRGBA, NumRects, pRects);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(
-                        eventId, ActionFlags::Clear | ActionFlags::ClearColor, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId =
+            m_Cmd->HandlePreCallback(list, ActionFlags::Clear | ActionFlags::ClearColor);
         Unwrap(list)->ClearRenderTargetView(Unwrap(RenderTargetView), ColorRGBA, NumRects, pRects);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear | ActionFlags::ClearColor,
-                                            list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(
+                          eventId, ActionFlags::Clear | ActionFlags::ClearColor, list))
+        {
+          Unwrap(list)->ClearRenderTargetView(Unwrap(RenderTargetView), ColorRGBA, NumRects, pRects);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear | ActionFlags::ClearColor,
+                                              list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)->ClearRenderTargetView(Unwrap(RenderTargetView), ColorRGBA, NumRects, pRects);
+
       {
         m_Cmd->AddEvent();
 
@@ -4675,8 +5076,30 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearRenderTargetView(
             Subresource(GetMipForRtv(descriptor->GetRTV()), GetSliceForRtv(descriptor->GetRTV()));
         m_Cmd->AddAction(action);
 
+        if(IsLoading(m_State))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::ReplayClearOp clear;
+          clear.resource = descriptor->GetResResourceId();
+          clear.relativeEvent = info.curEventID;
+          clear.unconditional = info.state.predication.buffer == ResourceId();
+          WrappedID3D12Resource *resource =
+              GetResourceManager()->GetResAs<WrappedID3D12Resource>(clear.resource);
+          if(resource)
+          {
+            const D3D12_RESOURCE_DESC resourceDesc = resource->GetReal()->GetDesc();
+            D3D12_FEATURE_DATA_FORMAT_INFO formatInfo = {resourceDesc.Format};
+            if(SUCCEEDED(m_pDevice->GetReal()->CheckFeatureSupport(
+                   D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo))))
+              clear.fullResource = D3D12ReplayFullRTVClear(resourceDesc, descriptor->GetRTV(),
+                                                           NumRects, formatInfo.PlaneCount);
+          }
+          info.replayClearOps.push_back(clear);
+        }
+
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(descriptor->GetResResourceId(), ResourceUsage::Clear);
+        eventNode.resourceUsage.push_back(
+            make_rdcpair(descriptor->GetResResourceId(), ResourceUsage::Clear));
       }
     }
   }
@@ -4704,6 +5127,7 @@ void WrappedID3D12GraphicsCommandList::ClearRenderTargetView(
       D3D12Descriptor *desc = GetWrapped(RenderTargetView);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetHeapResourceId(), eFrameRef_Read);
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_Read);
+      RecordPlacedResourceOpById(desc->GetResResourceId());
     }
   }
 }
@@ -4741,24 +5165,31 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearUnorderedAccessViewUint(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Clear) : 0;
-      Unwrap(list)->ClearUnorderedAccessViewUint(Unwrap(ViewGPUHandleInCurrentHeap),
-                                                 Unwrap(ViewCPUHandle), Unwrap(pResource), Values,
-                                                 NumRects, pRects);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Clear, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Clear);
         Unwrap(list)->ClearUnorderedAccessViewUint(Unwrap(ViewGPUHandleInCurrentHeap),
                                                    Unwrap(ViewCPUHandle), Unwrap(pResource), Values,
                                                    NumRects, pRects);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Clear, list))
+        {
+          Unwrap(list)->ClearUnorderedAccessViewUint(Unwrap(ViewGPUHandleInCurrentHeap),
+                                                     Unwrap(ViewCPUHandle), Unwrap(pResource),
+                                                     Values, NumRects, pRects);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->ClearUnorderedAccessViewUint(Unwrap(ViewGPUHandleInCurrentHeap), Unwrap(ViewCPUHandle),
+                                         Unwrap(pResource), Values, NumRects, pRects);
+
       {
         m_Cmd->AddEvent();
 
@@ -4770,7 +5201,7 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearUnorderedAccessViewUint(
         m_Cmd->AddAction(action);
 
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(GetResID(pResource), ResourceUsage::Clear);
+        eventNode.resourceUsage.push_back(make_rdcpair(GetResID(pResource), ResourceUsage::Clear));
       }
     }
   }
@@ -4806,6 +5237,7 @@ void WrappedID3D12GraphicsCommandList::ClearUnorderedAccessViewUint(
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
 
       m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+      RecordPlacedResourceOp(pResource);
     }
   }
 }
@@ -4843,24 +5275,31 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearUnorderedAccessViewFloat(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Clear) : 0;
-      Unwrap(list)->ClearUnorderedAccessViewFloat(Unwrap(ViewGPUHandleInCurrentHeap),
-                                                  Unwrap(ViewCPUHandle), Unwrap(pResource), Values,
-                                                  NumRects, pRects);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Clear, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Clear);
         Unwrap(list)->ClearUnorderedAccessViewFloat(Unwrap(ViewGPUHandleInCurrentHeap),
                                                     Unwrap(ViewCPUHandle), Unwrap(pResource),
                                                     Values, NumRects, pRects);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Clear, list))
+        {
+          Unwrap(list)->ClearUnorderedAccessViewFloat(Unwrap(ViewGPUHandleInCurrentHeap),
+                                                      Unwrap(ViewCPUHandle), Unwrap(pResource),
+                                                      Values, NumRects, pRects);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Clear, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->ClearUnorderedAccessViewFloat(Unwrap(ViewGPUHandleInCurrentHeap), Unwrap(ViewCPUHandle),
+                                          Unwrap(pResource), Values, NumRects, pRects);
+
       {
         m_Cmd->AddEvent();
 
@@ -4872,7 +5311,7 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ClearUnorderedAccessViewFloat(
         m_Cmd->AddAction(action);
 
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(GetResID(pResource), ResourceUsage::Clear);
+        eventNode.resourceUsage.push_back(make_rdcpair(GetResID(pResource), ResourceUsage::Clear));
       }
     }
   }
@@ -4908,6 +5347,7 @@ void WrappedID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat(
       m_ListRecord->MarkResourceFrameReferenced(desc->GetResResourceId(), eFrameRef_PartialWrite);
 
       m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+      RecordPlacedResourceOp(pResource);
     }
   }
 }
@@ -4928,22 +5368,26 @@ bool WrappedID3D12GraphicsCommandList::Serialise_DiscardResource(SerialiserType 
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      Unwrap(list)->DiscardResource(Unwrap(pResource), pRegion);
-
-      if(!loading && m_pDevice->GetReplayOptions().optimisation != ReplayOptimisationLevel::Fastest)
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
-        m_pDevice->GetDebugManager()->FillWithDiscardPattern(
-            m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID),
-            m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].state, DiscardType::DiscardCall,
-            pResource, pRegion, D3D12_BARRIER_LAYOUT_UNDEFINED);
+        Unwrap(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->DiscardResource(Unwrap(pResource), pRegion);
+
+        if(m_pDevice->GetReplayOptions().optimisation != ReplayOptimisationLevel::Fastest)
+        {
+          m_pDevice->GetDebugManager()->FillWithDiscardPattern(
+              m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID),
+              m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID].state, DiscardType::DiscardCall,
+              pResource, pRegion, D3D12_BARRIER_LAYOUT_UNDEFINED);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)->DiscardResource(Unwrap(pResource), pRegion);
+
       {
         m_Cmd->AddEvent();
 
@@ -4955,7 +5399,25 @@ bool WrappedID3D12GraphicsCommandList::Serialise_DiscardResource(SerialiserType 
         m_Cmd->AddAction(action);
 
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(GetResID(pResource), ResourceUsage::Discard);
+        eventNode.resourceUsage.push_back(make_rdcpair(GetResID(pResource), ResourceUsage::Discard));
+
+        if(IsLoading(m_State))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::ReplayClearOp clear;
+          clear.resource = GetResID(pResource);
+          clear.relativeEvent = info.curEventID;
+          clear.unconditional = info.state.predication.buffer == ResourceId();
+          if(pResource)
+          {
+            const D3D12_RESOURCE_DESC desc = pResource->GetDesc();
+            clear.fullResource = D3D12ReplayFullDiscardPattern(
+                desc, pRegion,
+                m_pDevice->GetReplayOptions().optimisation != ReplayOptimisationLevel::Fastest,
+                GetNumSubresources(m_pDevice, &desc));
+          }
+          info.replayClearOps.push_back(clear);
+        }
       }
     }
   }
@@ -4976,6 +5438,7 @@ void WrappedID3D12GraphicsCommandList::DiscardResource(ID3D12Resource *pResource
 
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pResource), eFrameRef_PartialWrite);
+    RecordPlacedResourceOp(pResource);
   }
 }
 
@@ -5004,22 +5467,30 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyBufferRegion(SerialiserType
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Copy) : 0;
-      Unwrap(list)->CopyBufferRegion(Unwrap(pDstBuffer), DstOffset, Unwrap(pSrcBuffer), SrcOffset,
-                                     NumBytes);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Copy);
         Unwrap(list)->CopyBufferRegion(Unwrap(pDstBuffer), DstOffset, Unwrap(pSrcBuffer), SrcOffset,
                                        NumBytes);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        m_pDevice->RecordReplayBufferPatches(list, pDstBuffer);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+        {
+          Unwrap(list)->CopyBufferRegion(Unwrap(pDstBuffer), DstOffset, Unwrap(pSrcBuffer),
+                                         SrcOffset, NumBytes);
+          m_pDevice->RecordReplayBufferPatches(list, pDstBuffer);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->CopyBufferRegion(Unwrap(pDstBuffer), DstOffset, Unwrap(pSrcBuffer), SrcOffset, NumBytes);
+
       {
         m_Cmd->AddEvent();
 
@@ -5037,12 +5508,14 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyBufferRegion(SerialiserType
 
         if(pSrcBuffer == pDstBuffer)
         {
-          eventNode.AddResourceUsage(GetResID(pSrcBuffer), ResourceUsage::Copy);
+          eventNode.resourceUsage.push_back(make_rdcpair(GetResID(pSrcBuffer), ResourceUsage::Copy));
         }
         else
         {
-          eventNode.AddResourceUsage(GetResID(pSrcBuffer), ResourceUsage::CopySrc);
-          eventNode.AddResourceUsage(GetResID(pDstBuffer), ResourceUsage::CopyDst);
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pSrcBuffer), ResourceUsage::CopySrc));
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pDstBuffer), ResourceUsage::CopyDst));
         }
       }
     }
@@ -5058,6 +5531,12 @@ void WrappedID3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuff
   SERIALISE_TIME_CALL(m_pList->CopyBufferRegion(Unwrap(pDstBuffer), DstOffset, Unwrap(pSrcBuffer),
                                                 SrcOffset, NumBytes));
 
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D12ApiMonitor::OnCopyBufferRegion(GetResID(pDstBuffer), DstOffset, GetResID(pSrcBuffer),
+                                        SrcOffset, NumBytes);
+#endif
+
   if(IsCaptureMode(m_State))
   {
     CACHE_THREAD_SERIALISER();
@@ -5068,6 +5547,7 @@ void WrappedID3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuff
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstBuffer), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcBuffer), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstBuffer);
   }
 }
 
@@ -5091,25 +5571,32 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyTextureRegion(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    D3D12_TEXTURE_COPY_LOCATION unwrappedDst = dst;
+    unwrappedDst.pResource = Unwrap(unwrappedDst.pResource);
+    D3D12_TEXTURE_COPY_LOCATION unwrappedSrc = src;
+    unwrappedSrc.pResource = Unwrap(unwrappedSrc.pResource);
+
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Copy) : 0;
-      D3D12_TEXTURE_COPY_LOCATION unwrappedDst = dst;
-      unwrappedDst.pResource = Unwrap(unwrappedDst.pResource);
-      D3D12_TEXTURE_COPY_LOCATION unwrappedSrc = src;
-      unwrappedSrc.pResource = Unwrap(unwrappedSrc.pResource);
-
-      Unwrap(list)->CopyTextureRegion(&unwrappedDst, DstX, DstY, DstZ, &unwrappedSrc, pSrcBox);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Copy);
         Unwrap(list)->CopyTextureRegion(&unwrappedDst, DstX, DstY, DstZ, &unwrappedSrc, pSrcBox);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        m_pDevice->RecordReplayBufferPatches(list, dst.pResource);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+        {
+          Unwrap(list)->CopyTextureRegion(&unwrappedDst, DstX, DstY, DstZ, &unwrappedSrc, pSrcBox);
+          m_pDevice->RecordReplayBufferPatches(list, dst.pResource);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)->CopyTextureRegion(&unwrappedDst, DstX, DstY, DstZ, &unwrappedSrc, pSrcBox);
+
       {
         m_Cmd->AddEvent();
 
@@ -5118,6 +5605,32 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyTextureRegion(
 
         ResourceId origSrc = liveSrc;
         ResourceId origDst = liveDst;
+
+        if(IsLoading(m_State))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::ReplayTextureCopyOp copy;
+          copy.source = origSrc;
+          copy.destination = origDst;
+          copy.relativeEvent = info.curEventID;
+          copy.unconditional = info.state.predication.buffer == ResourceId();
+          // The first supported region-copy initialization is one complete texture subresource
+          // which is also the whole resource. Arrays/mips/planes require collective coverage.
+          if(dst.pResource && src.pResource && dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+             src.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && dst.SubresourceIndex == 0 &&
+             src.SubresourceIndex == 0 && !pSrcBox && DstX == 0 && DstY == 0 && DstZ == 0)
+          {
+            const D3D12_RESOURCE_DESC to = dst.pResource->GetDesc(), from = src.pResource->GetDesc();
+            copy.fullResource =
+                GetNumSubresources(m_pDevice, &to) == 1 &&
+                GetNumSubresources(m_pDevice, &from) == 1 && to.Dimension == from.Dimension &&
+                to.Width == from.Width && to.Height == from.Height &&
+                to.DepthOrArraySize == from.DepthOrArraySize && to.Format == from.Format &&
+                to.SampleDesc.Count == from.SampleDesc.Count &&
+                to.SampleDesc.Quality == from.SampleDesc.Quality;
+          }
+          info.RecordReplayTextureCopy(copy);
+        }
 
         ActionDescription action;
         action.flags |= ActionFlags::Copy;
@@ -5146,12 +5659,12 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyTextureRegion(
 
         if(origSrc == origDst)
         {
-          eventNode.AddResourceUsage(liveSrc, ResourceUsage::Copy);
+          eventNode.resourceUsage.push_back(make_rdcpair(liveSrc, ResourceUsage::Copy));
         }
         else
         {
-          eventNode.AddResourceUsage(liveSrc, ResourceUsage::CopySrc);
-          eventNode.AddResourceUsage(liveDst, ResourceUsage::CopyDst);
+          eventNode.resourceUsage.push_back(make_rdcpair(liveSrc, ResourceUsage::CopySrc));
+          eventNode.resourceUsage.push_back(make_rdcpair(liveDst, ResourceUsage::CopyDst));
         }
       }
     }
@@ -5173,6 +5686,16 @@ void WrappedID3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COP
 
   SERIALISE_TIME_CALL(m_pList->CopyTextureRegion(&dst, DstX, DstY, DstZ, &src, pSrcBox));
 
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+  {
+    UINT dstSub = (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) ? pDst->SubresourceIndex : 0;
+    UINT srcSub = (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) ? pSrc->SubresourceIndex : 0;
+    D3D12ApiMonitor::OnCopyTextureRegion(GetResID(pDst->pResource), dstSub,
+                                         GetResID(pSrc->pResource), srcSub);
+  }
+#endif
+
   if(IsCaptureMode(m_State))
   {
     CACHE_THREAD_SERIALISER();
@@ -5183,6 +5706,7 @@ void WrappedID3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COP
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDst->pResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrc->pResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDst->pResource);
   }
 }
 
@@ -5202,20 +5726,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyResource(SerialiserType &se
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Copy) : 0;
-      Unwrap(list)->CopyResource(Unwrap(pDstResource), Unwrap(pSrcResource));
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Copy);
         Unwrap(list)->CopyResource(Unwrap(pDstResource), Unwrap(pSrcResource));
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        m_pDevice->RecordReplayBufferPatches(list, pDstResource);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+        {
+          Unwrap(list)->CopyResource(Unwrap(pDstResource), Unwrap(pSrcResource));
+          m_pDevice->RecordReplayBufferPatches(list, pDstResource);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)->CopyResource(Unwrap(pDstResource), Unwrap(pSrcResource));
+
       {
         m_Cmd->AddEvent();
 
@@ -5225,6 +5756,27 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyResource(SerialiserType &se
         action.copyDestination = GetResID(pDstResource);
         action.copyDestinationSubresource = Subresource();
 
+        if(IsLoading(m_State))
+        {
+          BakedCmdListInfo &info = m_Cmd->m_BakedCmdListInfo[m_Cmd->m_LastCmdListID];
+          BakedCmdListInfo::ReplayTextureCopyOp copy;
+          copy.source = GetResID(pSrcResource);
+          copy.destination = GetResID(pDstResource);
+          copy.relativeEvent = info.curEventID;
+          copy.unconditional = info.state.predication.buffer == ResourceId();
+          if(pSrcResource && pDstResource && pSrcResource != pDstResource)
+          {
+            const D3D12_RESOURCE_DESC to = pDstResource->GetDesc(), from = pSrcResource->GetDesc();
+            copy.fullResource = to.Dimension == from.Dimension && to.Width == from.Width &&
+                                to.Height == from.Height &&
+                                to.DepthOrArraySize == from.DepthOrArraySize &&
+                                to.MipLevels == from.MipLevels && to.Format == from.Format &&
+                                to.SampleDesc.Count == from.SampleDesc.Count &&
+                                to.SampleDesc.Quality == from.SampleDesc.Quality;
+          }
+          info.RecordReplayTextureCopy(copy);
+        }
+
         action.flags |= ActionFlags::Copy;
 
         m_Cmd->AddAction(action);
@@ -5233,12 +5785,14 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyResource(SerialiserType &se
 
         if(pSrcResource == pDstResource)
         {
-          eventNode.AddResourceUsage(GetResID(pSrcResource), ResourceUsage::Copy);
+          eventNode.resourceUsage.push_back(make_rdcpair(GetResID(pSrcResource), ResourceUsage::Copy));
         }
         else
         {
-          eventNode.AddResourceUsage(GetResID(pSrcResource), ResourceUsage::CopySrc);
-          eventNode.AddResourceUsage(GetResID(pDstResource), ResourceUsage::CopyDst);
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pSrcResource), ResourceUsage::CopySrc));
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pDstResource), ResourceUsage::CopyDst));
         }
       }
     }
@@ -5252,6 +5806,11 @@ void WrappedID3D12GraphicsCommandList::CopyResource(ID3D12Resource *pDstResource
 {
   SERIALISE_TIME_CALL(m_pList->CopyResource(Unwrap(pDstResource), Unwrap(pSrcResource)));
 
+#if RENDERDOC_ENABLE_API_MONITOR
+  if(ApiMonitor::Inst().IsActive())
+    D3D12ApiMonitor::OnCopyResource(GetResID(pDstResource), GetResID(pSrcResource));
+#endif
+
   if(IsCaptureMode(m_State))
   {
     CACHE_THREAD_SERIALISER();
@@ -5262,6 +5821,7 @@ void WrappedID3D12GraphicsCommandList::CopyResource(ID3D12Resource *pDstResource
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstResource);
   }
 }
 
@@ -5284,22 +5844,28 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ResolveSubresource(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Resolve) : 0;
-      Unwrap(list)->ResolveSubresource(Unwrap(pDstResource), DstSubresource, Unwrap(pSrcResource),
-                                       SrcSubresource, Format);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Resolve, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Resolve);
         Unwrap(list)->ResolveSubresource(Unwrap(pDstResource), DstSubresource, Unwrap(pSrcResource),
                                          SrcSubresource, Format);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Resolve, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Resolve, list))
+        {
+          Unwrap(list)->ResolveSubresource(Unwrap(pDstResource), DstSubresource,
+                                           Unwrap(pSrcResource), SrcSubresource, Format);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Resolve, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->ResolveSubresource(Unwrap(pDstResource), DstSubresource, Unwrap(pSrcResource),
+                               SrcSubresource, Format);
+
       {
         m_Cmd->AddEvent();
 
@@ -5322,12 +5888,15 @@ bool WrappedID3D12GraphicsCommandList::Serialise_ResolveSubresource(
 
         if(pSrcResource == pDstResource)
         {
-          eventNode.AddResourceUsage(GetResID(pSrcResource), ResourceUsage::Resolve);
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pSrcResource), ResourceUsage::Resolve));
         }
         else
         {
-          eventNode.AddResourceUsage(GetResID(pSrcResource), ResourceUsage::ResolveSrc);
-          eventNode.AddResourceUsage(GetResID(pDstResource), ResourceUsage::ResolveDst);
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pSrcResource), ResourceUsage::ResolveSrc));
+          eventNode.resourceUsage.push_back(
+              make_rdcpair(GetResID(pDstResource), ResourceUsage::ResolveDst));
         }
       }
     }
@@ -5355,6 +5924,7 @@ void WrappedID3D12GraphicsCommandList::ResolveSubresource(ID3D12Resource *pDstRe
     m_ListRecord->AddChunk(scope.Get(m_ListRecord->cmdInfo->alloc));
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pDstResource), eFrameRef_PartialWrite);
     m_ListRecord->MarkResourceFrameReferenced(GetResID(pSrcResource), eFrameRef_Read);
+    RecordPlacedResourceOp(pDstResource);
   }
 }
 
@@ -5380,22 +5950,29 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyTiles(
   {
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      uint32_t eventId = !loading ? m_Cmd->HandlePreCallback(list, ActionFlags::Copy) : 0;
-      Unwrap(list)->CopyTiles(Unwrap(pTiledResource), &TileRegionStartCoordinate, &TileRegionSize,
-                              Unwrap(pBuffer), BufferStartOffsetInBytes, Flags);
-      if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
       {
+        ID3D12GraphicsCommandListX *list = m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID);
+
+        uint32_t eventId = m_Cmd->HandlePreCallback(list, ActionFlags::Copy);
         Unwrap(list)->CopyTiles(Unwrap(pTiledResource), &TileRegionStartCoordinate, &TileRegionSize,
                                 Unwrap(pBuffer), BufferStartOffsetInBytes, Flags);
-        m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        if(eventId && m_Cmd->m_ActionCallback->PostMisc(eventId, ActionFlags::Copy, list))
+        {
+          Unwrap(list)->CopyTiles(Unwrap(pTiledResource), &TileRegionStartCoordinate,
+                                  &TileRegionSize, Unwrap(pBuffer), BufferStartOffsetInBytes, Flags);
+          m_Cmd->m_ActionCallback->PostRemisc(eventId, ActionFlags::Copy, list);
+        }
       }
-      if(loading)
+    }
+    else
+    {
+      Unwrap(pCommandList)
+          ->CopyTiles(Unwrap(pTiledResource), &TileRegionStartCoordinate, &TileRegionSize,
+                      Unwrap(pBuffer), BufferStartOffsetInBytes, Flags);
+
       {
         m_Cmd->AddEvent();
 
@@ -5426,8 +6003,8 @@ bool WrappedID3D12GraphicsCommandList::Serialise_CopyTiles(
         m_Cmd->AddAction(action);
 
         D3D12EventNode &eventNode = m_Cmd->GetLastEventNode();
-        eventNode.AddResourceUsage(liveSrc, ResourceUsage::CopySrc);
-        eventNode.AddResourceUsage(liveDst, ResourceUsage::CopyDst);
+        eventNode.resourceUsage.push_back(make_rdcpair(liveSrc, ResourceUsage::CopySrc));
+        eventNode.resourceUsage.push_back(make_rdcpair(liveDst, ResourceUsage::CopyDst));
       }
     }
   }

@@ -26,9 +26,12 @@
 #include "../vk_core.h"
 #include "../vk_debug.h"
 #include "core/settings.h"
+#include "replay/replay_timing.h"
+#include "replay/resource_usage.h"
 
 RDOC_EXTERN_CONFIG(bool, Vulkan_Debug_VerboseCommandRecording);
 RDOC_EXTERN_CONFIG(bool, Vulkan_Debug_SingleSubmitFlushing);
+
 
 template <typename SerialiserType>
 bool WrappedVulkan::Serialise_vkGetDeviceQueue(SerialiserType &ser, VkDevice device,
@@ -185,6 +188,7 @@ void WrappedVulkan::DoSubmit(VkQueue queue, VkSubmitInfo2 submitInfo)
 
     // don't submit the fence, since we have nothing to wait on it being signalled, and we
     // might not have it correctly in the unsignalled state.
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitSubmit);
     ObjDisp(queue)->QueueSubmit2(Unwrap(queue), 1, unwrapped, VK_NULL_HANDLE);
   }
   else
@@ -238,6 +242,7 @@ void WrappedVulkan::DoSubmit(VkQueue queue, VkSubmitInfo2 submitInfo)
 
     // don't submit the fence, since we have nothing to wait on it being signalled, and we
     // might not have it correctly in the unsignalled state.
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitSubmit);
     ObjDisp(queue)->QueueSubmit(Unwrap(queue), 1, unwrapped, VK_NULL_HANDLE);
   }
 }
@@ -279,7 +284,11 @@ void WrappedVulkan::ReplayQueueSubmit(VkQueue queue, VkSubmitInfo2 submitInfo, r
   m_HasSubmit = true;
 
   if(IsLoading(m_State))
+    m_ReplayCapturedQueues.insert(queue);
+  m_CapturedReplayWorkSubmitted = true;
+  if(IsLoading(m_State))
   {
+    m_CheckpointSubmittedQueues.insert(GetResID(queue));
     AddEvent();
 
     uint32_t numCmds = submitInfo.commandBufferInfoCount;
@@ -368,6 +377,8 @@ void WrappedVulkan::ReplayQueueSubmit(VkQueue queue, VkSubmitInfo2 submitInfo, r
         }
       }
     }
+    if(numCmds > 0)
+      m_CheckpointSubmissionEnds.insert((uint32_t)m_EventNodes.size());
   }
   else
   {
@@ -396,6 +407,12 @@ void WrappedVulkan::ReplayQueueSubmit(VkQueue queue, VkSubmitInfo2 submitInfo, r
         }
       }
     }
+
+    const uint32_t completedEndEID = m_RootEventID - 1;
+    if(ReplayCheckpointSubmissionSkipped(completedEndEID))
+      return;
+
+    ForgetReplayCheckpointWrites(startEID, RDCMIN(completedEndEID, m_LastEventID));
 
     if(submitInfo.commandBufferInfoCount == 0)
     {
@@ -461,6 +478,8 @@ void WrappedVulkan::ReplayQueueSubmit(VkQueue queue, VkSubmitInfo2 submitInfo, r
 
       submitInfo.pCommandBufferInfos = rerecordedCmds.data();
 
+      if(!rerecordedCmds.empty())
+        ++m_CheckpointExecutedSubmissions;
       if(Vulkan_Debug_SingleSubmitFlushing())
       {
         submitInfo.commandBufferInfoCount = 1;
@@ -478,6 +497,9 @@ void WrappedVulkan::ReplayQueueSubmit(VkQueue queue, VkSubmitInfo2 submitInfo, r
 
         DoSubmit(queue, submitInfo);
       }
+      if(m_CheckpointSaveSubmissions && m_LastEventID >= completedEndEID && !rerecordedCmds.empty())
+        SaveReplayCheckpoint(completedEndEID, eReplay_Full,
+                             ReplayCheckpointKind::CompletedSubmission);
     }
   }
 
@@ -564,12 +586,10 @@ bool WrappedVulkan::PatchIndirectDraw(size_t drawIndex, uint32_t paramStride,
     if(drawIdx)
       drawIdx->data.basic.u = drawIndex;
 
-    SDObject *offsetOrAddress = chunk->FindChild("offset");
-    if(!offsetOrAddress)
-      offsetOrAddress = chunk->FindChild("address");
+    SDObject *offset = chunk->FindChild("offset");
 
-    if(offsetOrAddress)
-      offsetOrAddress->data.basic.u += drawIndex * paramStride;
+    if(offset)
+      offset->data.basic.u += drawIndex * paramStride;
 
     SDObject *command = chunk->FindChild("command");
 
@@ -641,10 +661,8 @@ SDObject *WrappedVulkan::InsertEventNodes(BakedCmdBufferInfo &cmdBufInfo)
         args = &unknown;
       }
 
-      rdcstr name = GetStructuredFile()->chunks[n.event.chunkIndex]->name;
-
       n.action.customName =
-          StringFormat::Fmt("%s(<%u, %u, %u>)", name.c_str(), args->x, args->y, args->z);
+          StringFormat::Fmt("vkCmdDispatchIndirect(<%u, %u, %u>)", args->x, args->y, args->z);
       n.action.dispatchDimension[0] = args->x;
       n.action.dispatchDimension[1] = args->y;
       n.action.dispatchDimension[2] = args->z;
@@ -694,22 +712,21 @@ SDObject *WrappedVulkan::InsertEventNodes(BakedCmdBufferInfo &cmdBufInfo)
         // or clone the subdraw to create more that we can then patch.
         if(countExtraNodes != 0)
         {
-          size_t baseCommandStart = i + 1;
           // everything afterwards is adjusted. Now see if we need to remove the subdraw or clone it
           if(indirectCount == 0)
           {
             // Copy the flags and resource usage from the subdraw to the indirect action (push marker)
-            n.action.flags |= eventNodes[baseCommandStart].action.flags;
+            n.action.flags |= eventNodes[i + 1].action.flags;
             // This ordering matches the existing ordering in the ActionNode resource usage
-            n.resourceUsage.swap(eventNodes[baseCommandStart].resourceUsage);
-            n.resourceUsage.append(eventNodes[baseCommandStart].resourceUsage);
+            n.resourceUsage.swap(eventNodes[i + 1].resourceUsage);
+            n.resourceUsage.append(eventNodes[i + 1].resourceUsage);
 
             // i is the pushmarker, which we leave. i+1 is the subdraw
-            eventNodes.erase(baseCommandStart);
+            eventNodes.erase(i + 1);
           }
           else if(countExtraNodes > 0)
           {
-            uint32_t chunkIndex = eventNodes[baseCommandStart].event.chunkIndex;
+            uint32_t chunkIndex = eventNodes[i + 1].event.chunkIndex;
             // duplicate the fake structured data chunk N times
             SDChunk *chunk = m_StructuredFile->chunks[chunkIndex];
 
@@ -719,19 +736,17 @@ SDObject *WrappedVulkan::InsertEventNodes(BakedCmdBufferInfo &cmdBufInfo)
               m_StructuredFile->chunks.push_back(chunk->Duplicate());
 
             // now copy the subdraw so we're not inserting into the array from itself
-            VulkanEventNode node = eventNodes[baseCommandStart];
-            size_t baseCommandEnd = baseCommandStart + 1;
+            VulkanEventNode node = eventNodes[i + 1];
 
             eventNodes.resize(eventNodes.size() + countExtraNodes);
-            // Shift the nodes after the placeholder forwards by countExtraNodes
-            for(size_t e = eventNodes.size() - 1; e >= baseCommandEnd + countExtraNodes; e--)
+            for(size_t e = eventNodes.size() - 1; e > i + 1 + countExtraNodes; e--)
               eventNodes[e] = std::move(eventNodes[e - countExtraNodes]);
 
             // then insert enough duplicates
             for(int32_t e = 0; e < countExtraNodes; e++)
             {
               node.event.chunkIndex = baseAddedChunk + e;
-              eventNodes[baseCommandEnd + e] = node;
+              eventNodes[i + 2 + e] = node;
             }
           }
         }
@@ -838,6 +853,12 @@ SDObject *WrappedVulkan::InsertEventNodes(BakedCmdBufferInfo &cmdBufInfo)
                           annot.valueVectorWidth, annot.value);
       }
       n.event.annotations = localAnnotations->Duplicate();
+    }
+    if(n.action.actionId == UINT32_MAX)
+    {
+      const uint32_t event = (uint32_t)m_EventNodes.size() + 1;
+      RecordReplayPatchSubmittedReads(n, event);
+      RecordReplayCheckpointSubmittedWrites(n, event);
     }
     m_EventNodes.push_back(n);
   }
@@ -1308,7 +1329,10 @@ bool WrappedVulkan::Serialise_vkQueueSubmit(SerialiserType &ser, VkQueue queue, 
       RDCDEBUG("Previous queue execution was on queue %s, now executing %s, syncing GPU",
                ToStr(GetResID(m_PrevQueue)).c_str(), ToStr(GetResID(queue)).c_str());
       if(m_PrevQueue != VK_NULL_HANDLE)
+      {
+        ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
         ObjDisp(m_PrevQueue)->QueueWaitIdle(Unwrap(m_PrevQueue));
+      }
 
       m_PrevQueue = queue;
     }
@@ -1319,12 +1343,15 @@ bool WrappedVulkan::Serialise_vkQueueSubmit(SerialiserType &ser, VkQueue queue, 
       if(pSubmits[i].waitSemaphoreCount > 0)
         doWait = true;
 
-    if(doWait)
+    if(doWait && !(CanDeferInitialRestore() && !m_CapturedReplayWorkSubmitted && queue == m_Queue))
+    {
+      ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
       ObjDisp(queue)->QueueWaitIdle(Unwrap(queue));
+    }
 
     // add an action use for this submission, to tally up with any debug messages that come from it
     if(IsLoading(m_State))
-      GetLoadingEventNode().addActionUse = true;
+      m_LoadingEventNode.addActionUse = true;
 
     rdcarray<VkCommandBufferSubmitInfo> cmds;
 
@@ -1476,6 +1503,9 @@ VkResult WrappedVulkan::vkQueueSubmit(VkQueue queue, uint32_t submitCount,
     SERIALISE_TIME_CALL(ret = ObjDisp(queue)->QueueSubmit(Unwrap(queue), submitCount,
                                                           unwrappedSubmits, Unwrap(fence)));
 
+    if(capframe && ret == VK_SUCCESS && !commandBuffers.empty())
+      Atomic::CmpExch32(&m_BridgeSubmitSeen, 0, 1);
+
     if(capframe)
     {
       {
@@ -1537,7 +1567,10 @@ bool WrappedVulkan::Serialise_vkQueueSubmit2(SerialiserType &ser, VkQueue queue,
       RDCDEBUG("Previous queue execution was on queue %s, now executing %s, syncing GPU",
                ToStr(GetResID(m_PrevQueue)).c_str(), ToStr(GetResID(queue)).c_str());
       if(m_PrevQueue != VK_NULL_HANDLE)
+      {
+        ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
         ObjDisp(m_PrevQueue)->QueueWaitIdle(Unwrap(m_PrevQueue));
+      }
 
       m_PrevQueue = queue;
     }
@@ -1549,22 +1582,20 @@ bool WrappedVulkan::Serialise_vkQueueSubmit2(SerialiserType &ser, VkQueue queue,
         doWait = true;
 
     if(doWait)
+    {
+      ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
       ObjDisp(queue)->QueueWaitIdle(Unwrap(queue));
+    }
 
     // add an action use for this submission, to tally up with any debug messages that come from it
     if(IsLoading(m_State))
-      GetLoadingEventNode().addActionUse = true;
+      m_LoadingEventNode.addActionUse = true;
 
     for(uint32_t sub = 0; sub < submitCount; sub++)
     {
       rdcstr basename = StringFormat::Fmt("vkQueueSubmit2(%u)", pSubmits[sub].commandBufferInfoCount);
 
-      VkSubmitInfo2 submitInfo = pSubmits[sub];
-      submitInfo.waitSemaphoreInfoCount = 0;
-      submitInfo.pWaitSemaphoreInfos = NULL;
-      submitInfo.signalSemaphoreInfoCount = 0;
-      submitInfo.pSignalSemaphoreInfos = NULL;
-      ReplayQueueSubmit(queue, submitInfo, basename);
+      ReplayQueueSubmit(queue, pSubmits[sub], basename);
     }
     if(submitCount == 0)
     {
@@ -1671,6 +1702,9 @@ VkResult WrappedVulkan::vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
 
     SERIALISE_TIME_CALL(ret = ObjDisp(queue)->QueueSubmit2(Unwrap(queue), submitCount,
                                                            unwrappedSubmits, Unwrap(fence)));
+
+    if(capframe && ret == VK_SUCCESS && !commandBuffers.empty())
+      Atomic::CmpExch32(&m_BridgeSubmitSeen, 0, 1);
 
     if(capframe)
     {
@@ -2009,6 +2043,7 @@ bool WrappedVulkan::Serialise_vkQueueWaitIdle(SerialiserType &ser, VkQueue queue
 
   if(IsReplayingAndReading())
   {
+    ScopedReplayTimingSection timing(ReplayTimingSection::ExplicitWait);
     ObjDisp(queue)->QueueWaitIdle(Unwrap(queue));
   }
 

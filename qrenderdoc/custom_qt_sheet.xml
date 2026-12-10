@@ -6,11 +6,11 @@
         PageTemplate="generic"
         Description="Configuring where Qt is obtained from"
         xmlns="http://schemas.microsoft.com/build/2009/properties">
-    
+
     <Rule.Categories>
       <Category Name="Build" DisplayName="Build" />
     </Rule.Categories>
-    
+
     <Rule.DataSource>
       <DataSource Persistence="UserFile" HasConfigurationCondition="true" />
     </Rule.DataSource>
@@ -37,4 +37,3 @@
 		</StringProperty>
 	</Rule>
 </ProjectSchemaDefinitions>
-

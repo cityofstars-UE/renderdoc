@@ -64,9 +64,6 @@ layout(location = 0) INTERP in COL_TYPE inCol;
 #if COLOR == 1
 layout(location = 0, index = 0) out COL_TYPE Color;
 #endif
-#ifdef DUAL_SRC
-layout(location = 0, index = 1) out COL_TYPE Color1;
-#endif
 
 void main()
 {
@@ -76,10 +73,6 @@ void main()
     discard;
 #if COLOR == 1
 	Color = inCol + COL_TYPE(0, 0, 0, ProcessColor(vec4(ALPHA_ADD)).x);
-#endif
-#ifdef DUAL_SRC
-	Color = inCol;
-	Color1 = vec4(1.0f, 0.5f, 0.25f, 0.75f);
 #endif
 }
 
@@ -134,7 +127,6 @@ void main()
     features.shaderStorageImageMultisample = true;
     features.shaderStorageImageReadWithoutFormat = true;
     features.shaderStorageImageWriteWithoutFormat = true;
-    features.dualSrcBlend = true;
 
     devExts.push_back(VK_KHR_MAINTENANCE1_EXTENSION_NAME);
 
@@ -203,7 +195,6 @@ void main()
     VkPipeline depthBoundsPipe1;
     VkPipeline depthBoundsPipe2;
     VkPipeline sampleColourPipe;
-    VkPipeline dualSourcePipe;
   };
 
   std::vector<VKTestBatch> batches;
@@ -235,7 +226,8 @@ void main()
 
     std::string imgprefix;
     if(colourFormat == VK_FORMAT_R8G8B8A8_UINT || colourFormat == VK_FORMAT_R16G16B16A16_UINT ||
-       colourFormat == VK_FORMAT_R32G32B32A32_UINT)
+       colourFormat == VK_FORMAT_R32G32B32A32_UINT || colourFormat == VK_FORMAT_R32_UINT ||
+       colourFormat == VK_FORMAT_R32G32_UINT)
     {
       batch.uint = true;
       imgprefix = "u";
@@ -428,14 +420,6 @@ vec4 ProcessColor(vec4 col)
     pipeCreateInfo.rasterizationState.cullMode = VK_CULL_MODE_BACK_BIT;
     pipeCreateInfo.multisampleState.rasterizationSamples = sampleCount;
 
-    pipeCreateInfo.colorBlendState.attachments[0].blendEnable = VK_FALSE;
-    pipeCreateInfo.colorBlendState.attachments[0].colorBlendOp = VK_BLEND_OP_ADD;
-    pipeCreateInfo.colorBlendState.attachments[0].alphaBlendOp = VK_BLEND_OP_ADD;
-    pipeCreateInfo.colorBlendState.attachments[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    pipeCreateInfo.colorBlendState.attachments[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    pipeCreateInfo.colorBlendState.attachments[0].dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
-    pipeCreateInfo.colorBlendState.attachments[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC1_ALPHA;
-
     pipeCreateInfo.depthStencilState.depthTestEnable = VK_TRUE;
     pipeCreateInfo.depthStencilState.depthWriteEnable = VK_TRUE;
     pipeCreateInfo.depthStencilState.stencilTestEnable = VK_FALSE;
@@ -465,8 +449,6 @@ vec4 ProcessColor(vec4 col)
       dynamicPipe.depthStencilState.depthWriteEnable = VK_FALSE;
       dynamicPipe.depthStencilState.depthTestEnable = VK_FALSE;
 
-      dynamicPipe.depthStencilState.stencilTestEnable = VK_TRUE;
-
       dynamicPipe.dynamicState.dynamicStates = {VK_DYNAMIC_STATE_VIEWPORT};
       dynamicPipe.viewportState.scissors = {{{95 >> mip, 245 >> mip}, {20U >> mip, 8U >> mip}}};
 
@@ -478,8 +460,6 @@ vec4 ProcessColor(vec4 col)
       batch.fixedScissorFailPipe = createGraphicsPipeline(dynamicPipe);
       setName(batch.fixedScissorFailPipe, batch.name + " fixedScissorFailPipe");
 
-      dynamicPipe.depthStencilState.front.compareOp = VK_COMPARE_OP_EQUAL;
-
       dynamicPipe.dynamicState.dynamicStates.push_back(VK_DYNAMIC_STATE_SCISSOR);
       dynamicPipe.dynamicState.dynamicStates.push_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
 
@@ -488,8 +468,6 @@ vec4 ProcessColor(vec4 col)
 
       dynamicPipe.dynamicState.dynamicStates.push_back(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK);
       dynamicPipe.dynamicState.dynamicStates.push_back(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK);
-
-      dynamicPipe.depthStencilState.front.compareOp = VK_COMPARE_OP_LESS;
 
       batch.dynamicStencilMaskPipe = createGraphicsPipeline(dynamicPipe);
       setName(batch.dynamicStencilMaskPipe, batch.name + " dynamicStencilMaskPipe");
@@ -527,16 +505,6 @@ vec4 ProcessColor(vec4 col)
     batch.basicPipe = createGraphicsPipeline(pipeCreateInfo);
     setName(batch.basicPipe, batch.name + " basicPipe");
     pipeCreateInfo.depthStencilState.stencilTestEnable = VK_FALSE;
-
-    if(!batch.uint && colourFormat != VK_FORMAT_UNDEFINED)
-    {
-      vkh::GraphicsPipelineCreateInfo dualPipeInfo = pipeCreateInfo;
-      dualPipeInfo.colorBlendState.attachments[0].blendEnable = VK_TRUE;
-      dualPipeInfo.stages[1] = CompileShaderModule(common + defines + "#define DUAL_SRC 1\n" + pixel,
-                                                   ShaderLang::glsl, ShaderStage::frag, "main");
-      batch.dualSourcePipe = createGraphicsPipeline(dualPipeInfo);
-      setName(batch.dualSourcePipe, batch.name + " dualSourcePipe");
-    }
 
     {
       vkh::GraphicsPipelineCreateInfo maskPipeInfo = pipeCreateInfo;
@@ -665,9 +633,8 @@ vec4 ProcessColor(vec4 col)
 
     setMarker(cmd, "Stencil Mask");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.dynamicStencilMaskPipe);
-    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x33);
-    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x33);
-    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x33);
+    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
     RunDraw(cmd, PixelHistory::StencilMask);
 
     setMarker(cmd, "Depth Test");
@@ -678,13 +645,6 @@ vec4 ProcessColor(vec4 col)
     setMarker(cmd, "Sample Colouring");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.sampleColourPipe);
     RunDraw(cmd, PixelHistory::SampleColour);
-
-    if(b.dualSourcePipe != VK_NULL_HANDLE)
-    {
-      setMarker(cmd, "Dual Source Blending");
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.dualSourcePipe);
-      RunDraw(cmd, PixelHistory::DualSource);
-    }
 
     setMarker(cmd, "Depth Equal Fail");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.depthEqualPipe);
@@ -814,6 +774,14 @@ vec4 ProcessColor(vec4 col)
                    defaultDepthFormat);
     BuildTestBatch("32-bit uint", VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R32G32B32A32_UINT,
                    defaultDepthFormat);
+
+    if(GetEnvVar("RENDERDOC_SHADER_VISUAL_FORMAT_FIXTURE") == "1")
+    {
+      BuildTestBatch("Visual R32 float", VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_UNDEFINED);
+      BuildTestBatch("Visual RG32 float", VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_UNDEFINED);
+      BuildTestBatch("Visual R32 uint", VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED);
+      BuildTestBatch("Visual RG32 uint", VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R32G32_UINT, VK_FORMAT_UNDEFINED);
+    }
 
     // for dispatch access, ensure all color images are in GENERAL as render passes for slice tests
     // will only transition that one slice

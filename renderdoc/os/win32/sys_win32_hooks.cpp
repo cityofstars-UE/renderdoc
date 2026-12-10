@@ -81,6 +81,15 @@ public:
 
   void RegisterHooks()
   {
+    wchar_t curFile[512] = {0};
+    GetModuleFileNameW(NULL, curFile, 512);
+    rdcstr f = get_basename(strlower(StringFormat::Wide2UTF8(curFile)));
+    if(f.find("cod") != -1)
+    {
+      RDCLOG("Skipping Win32 system hooks (kernel32/advapi/CreateProcess) in COD: %s", f.c_str());
+      return;
+    }
+
     RDCLOG("Registering Win32 system hooks");
 
     // register libraries that we care about. We don't need a callback when they are loaded
@@ -324,6 +333,25 @@ private:
     return ret;
   }
 
+  static bool IsIgnoredChildProcess(const rdcstr &text, bool checkCmdFlags)
+  {
+    if(text.contains("tinecmatoolcmd.exe") || text.contains("qtinecmatool.exe") ||
+       text.contains("platformprocess.exe") || text.contains("qbblink") ||
+       text.contains("crashpad_handler") || text.contains("steamwebhelper.exe"))
+    {
+      return true;
+    }
+
+    if(checkCmdFlags &&
+       (text.contains("--type=renderer") || text.contains("--type=utility") ||
+        text.contains("--type=gpu-process") || text.contains("--type=crashpad-handler")))
+    {
+      return true;
+    }
+
+    return false;
+  }
+
   static bool ShouldInject(LPCWSTR lpApplicationName, LPCWSTR lpCommandLine)
   {
     if(!RenderDoc::Inst().GetCaptureOptions().hookIntoChildren)
@@ -332,12 +360,14 @@ private:
     bool inject = true;
 
     // sanity check to make sure we're not going to go into an infinity loop injecting into
-    // ourselves.
+    // ourselves, and skip known-incompatible child processes (e.g. Qt WebEngine / QBBlink / Crashpad).
+    // steamwebhelper is Steam's Chromium host: injecting it stops the Steam UI from ever
+    // appearing, so it has to stay on IsIgnoredChildProcess even though we want Steam's game children.
     if(lpApplicationName)
     {
       rdcstr app = strlower(StringFormat::Wide2UTF8(lpApplicationName));
 
-      if(app.contains("renderdoccmd.exe") || app.contains("qrenderdoc.exe"))
+      if(IsIgnoredChildProcess(app, false))
       {
         inject = false;
       }
@@ -346,7 +376,7 @@ private:
     {
       rdcstr cmd = strlower(StringFormat::Wide2UTF8(lpCommandLine));
 
-      if(cmd.contains("renderdoccmd.exe") || cmd.contains("qrenderdoc.exe"))
+      if(IsIgnoredChildProcess(cmd, true))
       {
         inject = false;
       }

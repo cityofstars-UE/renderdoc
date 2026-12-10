@@ -49,6 +49,25 @@ public:
   // disallow copy of this object
   PipeState(const PipeState &) = delete;
 
+#if !defined(SWIG)
+  // C++ publication helper: copy common descriptor metadata while rebinding the API view to
+  // caller-owned state copies. The caller must preserve the lifetime of the pointed-to states
+  // and their shader reflection data for as long as this PipeState references them.
+  void CopyStateAndRebind(const PipeState &source, const D3D11Pipe::State *d3d11,
+                          const D3D12Pipe::State *d3d12, const GLPipe::State *gl,
+                          const VKPipe::State *vulkan)
+  {
+    m_PipelineType = source.m_PipelineType;
+    m_D3D11 = source.m_D3D11 ? d3d11 : NULL;
+    m_D3D12 = source.m_D3D12 ? d3d12 : NULL;
+    m_GL = source.m_GL ? gl : NULL;
+    m_Vulkan = source.m_Vulkan ? vulkan : NULL;
+    m_Access = source.m_Access;
+    m_Descriptors = source.m_Descriptors;
+    m_SamplerDescriptors = source.m_SamplerDescriptors;
+  }
+#endif
+
 #if defined(RENDERDOC_EXPORTS)
   // we initialise this internally only
   void SetState(const D3D11Pipe::State *d3d11)
@@ -176,12 +195,6 @@ public:
 )");
   uint32_t MultiviewBroadcastCount() const;
 
-  DOCUMENT(R"(
-:return: The number of multisample samples to use when not implicit from output targets.
-:rtype: int
-)");
-  uint32_t GetOverrideSampleCount() const;
-
   DOCUMENT(R"(Determines whether or not the current capture supports binding arrays of resources.
 
 :return: A boolean indicating if binding arrays of resources is supported.
@@ -264,7 +277,7 @@ This returns ``None`` if no shader is bound.
 
 :param ShaderStage stage: The shader stage to fetch.
 :return: The reflection data for the given shader.
-:rtype: Optional[ShaderReflection]
+:rtype: ShaderReflection
 )");
   const ShaderReflection *GetShaderReflection(ShaderStage stage) const;
 

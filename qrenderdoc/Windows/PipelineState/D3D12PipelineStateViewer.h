@@ -34,6 +34,7 @@ class D3D12PipelineStateViewer;
 
 class QXmlStreamWriter;
 
+class ComputeDebugSelector;
 class RDLabel;
 class RDTreeWidget;
 class RDTreeWidgetItem;
@@ -57,6 +58,8 @@ public:
 
   void SelectPipelineStage(PipelineStage stage);
   ResourceId GetResource(RDTreeWidgetItem *item);
+  bool GetTextureHistoryDetails(RDTreeWidgetItem *item, Subresource &subresource,
+                                CompType &typeCast);
 
 private slots:
   // automatic slots
@@ -80,10 +83,15 @@ private slots:
   void cbuffer_itemActivated(RDTreeWidgetItem *item, int column);
   void vertex_leave(QEvent *e);
 
+  void on_computeDebugSelector_clicked();
+  void computeDebugSelector_beginDebug(const rdcfixedarray<uint32_t, 3> &group,
+                                       const rdcfixedarray<uint32_t, 3> &thread);
+
 private:
   Ui::D3D12PipelineStateViewer *ui;
   ICaptureContext &m_Ctx;
   PipelineStateViewer &m_Common;
+  ComputeDebugSelector *m_ComputeDebugSelector;
 
   void setOldMeshPipeFlow();
   void setNewMeshPipeFlow();
@@ -112,6 +120,7 @@ private:
   bool showNode(bool usedSlot, bool filledSlot);
 
   bool m_ShowUnused = false;
+  uint64_t m_UpdateSerial = 0;
   bool m_ShowEmpty = false;
 
   QVariantList exportViewHTML(const Descriptor &descriptor, bool rw,

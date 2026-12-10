@@ -23,9 +23,15 @@
  ******************************************************************************/
 
 #include "ShaderViewer.h"
+#include <climits>
 #include <QComboBox>
+#include <QCryptographicHash>
+#include <QFile>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QListWidget>
 #include <QMenu>
@@ -35,7 +41,10 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QShortcut>
+#include <QTimer>
+#include <QToolButton>
 #include <QToolTip>
+#include "Code/CodeEditorService.h"
 #include "Code/Resources.h"
 #include "Code/ScintillaSyntax.h"
 #include "Widgets/Extended/RDLabel.h"
@@ -53,7 +62,7 @@
 
 bool ValidationShaderVariable(const ShaderVariable &var)
 {
-  // A Struct or array
+  // A Stuct or array
   if(var.members.size() != 0)
   {
     if(var.type != VarType::Struct && var.type != VarType::Unknown &&
@@ -226,6 +235,94 @@ ShaderViewer::ShaderViewer(ICaptureContext &ctx, QWidget *parent)
 {
   ui->setupUi(this);
 
+  m_AddToChatButton = new QToolButton(this);
+  m_AddToChatButton->setAutoRaise(false);
+  m_AddToChatButton->setIcon(Icons::text_add());
+  m_AddToChatButton->setText(tr("Add to chat"));
+  m_AddToChatButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+  m_AddToChatButton->setFocusPolicy(Qt::NoFocus);
+  m_AddToChatButton->setCursor(Qt::PointingHandCursor);
+  m_AddToChatButton->setAttribute(Qt::WA_ShowWithoutActivating);
+  // i18n-ignore: Qt stylesheet implementation; the visible button text is translated above.
+  m_AddToChatButton->setStyleSheet(lit(
+      "QToolButton { background: palette(base); color: palette(text); "
+      "border: 1px solid palette(mid); border-radius: 13px; padding: 4px 10px; } "
+      "QToolButton:hover { background: palette(midlight); }"));
+  m_AddToChatButton->hide();
+  QObject::connect(m_AddToChatButton, &QToolButton::clicked, this, [this]() {
+    const TextAttachmentSelection selection = m_TextAttachmentSelection;
+    m_AddToChatButton->hide();
+    addTextAttachmentToChat(selection);
+  });
+
+  m_CodeEditorService = new CodeEditorService(this);
+  if(!m_Ctx.Config().ShaderEditor_LanguageServer.isEmpty())
+    m_CodeEditorService->setLanguageServerCommand(m_Ctx.Config().ShaderEditor_LanguageServer);
+  m_CodeEditorService->setStatusHandler([this](const QString &message) {
+    if(!message.isEmpty())
+      QToolTip::showText(QCursor::pos(), message, this);
+  });
+  m_CodeEditorService->setDefinitionHandler(
+      [this](const CodeEditorService::Location &location) {
+        ScintillaEdit *editor = location.editor;
+
+        // Definitions in an include which is not part of the capture are opened as a read-only
+        // source tab. This keeps navigation complete without accidentally adding the file to the
+        // shader replacement payload.
+        if(!editor && !location.fileName.isEmpty())
+        {
+          QFile sourceFile(location.fileName);
+          if(sourceFile.exists() && sourceFile.size() <= 8 * 1024 * 1024 &&
+             sourceFile.open(QIODevice::ReadOnly))
+          {
+            const QByteArray source = sourceFile.readAll();
+            const QString suffix = QFileInfo(location.fileName).suffix().toLower();
+            ShaderEncoding encoding = ShaderEncoding::GLSL;
+            if(suffix == lit("hlsl") || suffix == lit("hlsli") || suffix == lit("fx") ||
+               suffix == lit("fxh"))
+              encoding = ShaderEncoding::HLSL;
+            else if(suffix == lit("slang"))
+              encoding = ShaderEncoding::Slang;
+
+            editor = AddFileScintilla(QFileInfo(location.fileName).fileName(),
+                                      QString::fromUtf8(source), encoding);
+            ((QWidget *)editor)->setProperty("filename", location.fileName);
+            ((QWidget *)editor)->setProperty("shaderNavigationOnly", true);
+            m_CodeEditorService->registerEditor(
+                editor, location.fileName,
+                encoding == ShaderEncoding::GLSL
+                    ? lit("glsl")
+                    : (encoding == ShaderEncoding::Slang ? lit("slang") : lit("hlsl")));
+          }
+        }
+
+        if(!editor)
+        {
+          QToolTip::showText(QCursor::pos(),
+                             tr("Definition: %1:%2")
+                                 .arg(location.fileName)
+                                 .arg(qMax(0, location.line) + 1),
+                             this);
+          return;
+        }
+
+        int position = location.position;
+        if(position < 0 && location.line >= 0)
+        {
+          const sptr_t start = editor->positionFromLine(location.line);
+          const sptr_t end = editor->lineEndPosition(location.line);
+          const QString lineText = QString::fromUtf8(editor->textRange(start, end));
+          position = int(start) + lineText.left(qMax(0, location.column)).toUtf8().size();
+        }
+        position = qBound(0, position, int(editor->length()));
+
+        m_FindEditor = editor;
+        ToolWindowManager::raiseToolWindow(editor);
+        editor->setSelection(position, position);
+        EnsureLineScrolled(editor, editor->lineFromPosition(position));
+        editor->QWidget::setFocus(Qt::ShortcutFocusReason);
+      });
+
   ui->constants->setFont(Formatter::PreferredFont());
   ui->accessedResources->setFont(Formatter::PreferredFont());
   ui->debugVars->setFont(Formatter::PreferredFont());
@@ -235,24 +332,46 @@ ShaderViewer::ShaderViewer(ICaptureContext &ctx, QWidget *parent)
   ui->outputSig->setFont(Formatter::PreferredFont());
   ui->callstack->setFont(Formatter::PreferredFont());
 
+  // we create this up front so its state stays persistent as much as possible.
+  m_FindReplace = new FindReplace(this);
+  m_FindReplace->hide();
+  m_FindTimer = new QTimer(this);
+  m_FindTimer->setSingleShot(true);
+  m_FindTimer->setInterval(75);
+
   m_FindResults = MakeEditor(lit("findresults"), QString(), SCLEX_NULL);
   m_FindResults->setReadOnly(true);
-  m_FindResults->setWindowTitle(lit("Find Results"));
+  m_FindResults->setWindowTitle(tr("Find Results"));
 
-  // we create this up front so its state stays persistent as much as possible.
-  m_FindReplace = new FindReplace(m_Scintillas, this);
-  m_FindReplace->setFindIndicator(1);
-  m_FindReplace->setDockManager(ui->docking);
-
-  m_FindReplace->setFindAllResultsDisplay(m_FindResults);
+  QObject::connect(m_FindResults, &ScintillaEdit::doubleClick, this,
+                   &ShaderViewer::resultsDoubleClick);
 
   // remove margins
   m_FindResults->setMarginWidthN(0, 0);
   m_FindResults->setMarginWidthN(1, 0);
   m_FindResults->setMarginWidthN(2, 0);
 
-  ui->docking->addToolWindow(m_FindReplace, ToolWindowManager::NoArea);
-  ui->docking->setToolWindowProperties(m_FindReplace, ToolWindowManager::HideOnClose);
+  QObject::connect(m_FindReplace, &FindReplace::performFindRequested, this,
+                   &ShaderViewer::performFind);
+  QObject::connect(m_FindReplace, &FindReplace::performFindAllRequested, this,
+                   &ShaderViewer::performFindAll);
+  QObject::connect(m_FindReplace, &FindReplace::performReplaceRequested, this,
+                   &ShaderViewer::performReplace);
+  QObject::connect(m_FindReplace, &FindReplace::performReplaceAllRequested, this,
+                   &ShaderViewer::performReplaceAll);
+  QObject::connect(m_FindReplace, &FindReplace::searchChanged, [this]() {
+    if(m_FindReplace->isVisible())
+      m_FindTimer->start();
+  });
+  QObject::connect(m_FindReplace, &FindReplace::closeRequested, this,
+                   &ShaderViewer::closeFindOverlay);
+  QObject::connect(m_FindReplace, &FindReplace::layoutChanged, this,
+                   &ShaderViewer::updateFindOverlayGeometry);
+  QObject::connect(m_FindTimer, &QTimer::timeout, this, &ShaderViewer::performIncrementalFind);
+  QObject::connect(m_FindReplace, &FindReplace::keyPress, [this](QKeyEvent *e) {
+    if(e->key() == Qt::Key_Escape)
+      closeFindOverlay();
+  });
 
   ui->docking->addToolWindow(m_FindResults, ToolWindowManager::NoArea);
   ui->docking->setToolWindowProperties(
@@ -264,9 +383,9 @@ ShaderViewer::ShaderViewer(ICaptureContext &ctx, QWidget *parent)
                    m_Ctx.APIProps().pipelineType == GraphicsAPI::Vulkan ? SCLEX_GLSL : SCLEX_HLSL);
     m_DisassemblyView->setReadOnly(true);
 
-    QObject::connect(m_DisassemblyView, &ScintillaEdit::keyPressed, [this](QKeyEvent *ev) {
-      m_FindReplace->handleEditorKeypress(m_DisassemblyView, ev);
-    });
+    QObject::connect(m_DisassemblyView, &ScintillaEdit::keyPressed, this,
+                     &ShaderViewer::readonly_keyPressed);
+    registerTextAttachmentEditor(m_DisassemblyView);
 
     m_Scintillas.push_back(m_DisassemblyView);
 
@@ -452,18 +571,24 @@ void ShaderViewer::editShader(ResourceId id, ShaderStage stage, const QString &e
     ScintillaEdit *scintilla = AddFileScintilla(name, text, shaderEncoding);
 
     scintilla->setReadOnly(false);
+    QObject::connect(scintilla, &ScintillaEdit::keyPressed, this, &ShaderViewer::editable_keyPressed);
 
     QObject::connect(scintilla, &ScintillaEdit::modified,
                      [this](int type, int, int, int, const QByteArray &, int, int, int) {
                        if(type & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_MOD_BEFOREINSERT |
                                   SC_MOD_BEFOREDELETE))
-                         m_FindReplace->clearFindState();
+                         m_FindState = FindState();
 
                        MarkModification();
                      });
     QWidget *w = (QWidget *)scintilla;
     w->setProperty("filename", kv.first);
     w->setProperty("origText", kv.second);
+    m_CodeEditorService->registerEditor(
+        scintilla, kv.first,
+        shaderEncoding == ShaderEncoding::GLSL
+            ? lit("glsl")
+            : (shaderEncoding == ShaderEncoding::Slang ? lit("slang") : lit("hlsl")));
 
     if(sel == NULL)
     {
@@ -482,7 +607,8 @@ void ShaderViewer::editShader(ResourceId id, ShaderStage stage, const QString &e
     ToolWindowManager::raiseToolWindow(sel);
 
   if(m_CustomShader)
-    title.prepend(tr("Editing %1 Shader").arg(ToQStr(stage, m_Ctx.APIProps().pipelineType)));
+    title.prepend(
+        tr("Editing %1 Shader").arg(ToQDisplayStr(stage, m_Ctx.APIProps().pipelineType)));
   else
     title.prepend(tr("Editing %1").arg(m_Ctx.GetResourceNameUnsuffixed(id)));
 
@@ -495,15 +621,14 @@ void ShaderViewer::editShader(ResourceId id, ShaderStage stage, const QString &e
 
   m_Errors = MakeEditor(lit("errors"), QString(), SCLEX_NULL);
   m_Errors->setReadOnly(true);
-  m_Errors->setWindowTitle(lit("Errors"));
+  m_Errors->setWindowTitle(tr("Errors"));
 
   // remove margins
   m_Errors->setMarginWidthN(0, 0);
   m_Errors->setMarginWidthN(1, 0);
   m_Errors->setMarginWidthN(2, 0);
 
-  QObject::connect(m_Errors, &ScintillaEdit::keyPressed,
-                   [this](QKeyEvent *ev) { m_FindReplace->handleEditorKeypress(m_Errors, ev); });
+  QObject::connect(m_Errors, &ScintillaEdit::keyPressed, this, &ShaderViewer::readonly_keyPressed);
 
   ui->docking->addToolWindow(
       m_Errors, ToolWindowManager::AreaReference(ToolWindowManager::BottomOf,
@@ -527,14 +652,12 @@ void ShaderViewer::cacheResources()
 {
   m_ReadOnlyResources = m_Ctx.CurPipelineState().GetReadOnlyResources(m_Stage, false);
   m_ReadWriteResources = m_Ctx.CurPipelineState().GetReadWriteResources(m_Stage, false);
-  m_Samplers = m_Ctx.CurPipelineState().GetSamplers(m_Stage, false);
-  m_Constants = m_Ctx.CurPipelineState().GetConstantBlocks(m_Stage, false);
 }
 
 void ShaderViewer::debugShader(const ShaderReflection *shader, ResourceId pipeline,
                                ShaderDebugTrace *trace, const QString &debugContext)
 {
-  m_ShaderDetails = shader;
+  m_ShaderDetails = shader ? std::make_shared<ShaderReflection>(*shader) : nullptr;
   m_Pipeline = pipeline;
   m_Trace = trace;
   m_Stage = ShaderStage::Vertex;
@@ -554,30 +677,34 @@ void ShaderViewer::debugShader(const ShaderReflection *shader, ResourceId pipeli
     m_Stage = m_ShaderDetails->stage;
 
     QPointer<ShaderViewer> me(this);
+    const auto shaderDetails = m_ShaderDetails;
 
-    m_Ctx.Replay().AsyncInvoke([me, this](IReplayController *r) {
+    m_Ctx.Replay().AsyncInvoke([me, this, shaderDetails, pipeline](IReplayController *r) {
       if(!me)
         return;
 
-      rdcarray<rdcstr> targets = r->GetDisassemblyTargets(m_Pipeline != ResourceId());
+      rdcarray<rdcstr> targets = r->GetDisassemblyTargets(pipeline != ResourceId());
+      rdcarray<rdcstr> pipelineTargets;
 
-      if(m_Pipeline == ResourceId())
+      if(pipeline == ResourceId())
       {
-        rdcarray<rdcstr> pipelineTargets = r->GetDisassemblyTargets(true);
+        pipelineTargets = r->GetDisassemblyTargets(true);
 
         if(pipelineTargets.size() > targets.size())
         {
-          m_PipelineTargets = pipelineTargets;
-          m_PipelineTargets.removeIf([&targets](const rdcstr &t) { return targets.contains(t); });
+          pipelineTargets.removeIf([&targets](const rdcstr &t) { return targets.contains(t); });
         }
+        else
+          pipelineTargets.clear();
       }
 
-      rdcstr disasm = r->DisassembleShader(m_Pipeline, m_ShaderDetails, "");
+      rdcstr disasm = r->DisassembleShader(pipeline, shaderDetails.get(), "");
 
       if(!me)
         return;
 
-      GUIInvoke::call(this, [this, targets, disasm]() {
+      GUIInvoke::call(this, [this, targets, pipelineTargets, disasm]() {
+        m_PipelineTargets = pipelineTargets;
         QStringList targetNames;
         for(int i = 0; i < targets.count(); i++)
         {
@@ -661,6 +788,13 @@ void ShaderViewer::debugShader(const ShaderReflection *shader, ResourceId pipeli
       QString text = f.contents;
 
       ScintillaEdit *scintilla = AddFileScintilla(name, text, m_ShaderDetails->debugInfo.encoding);
+      ((QWidget *)scintilla)->setProperty("filename", f.filename);
+      m_CodeEditorService->registerEditor(
+          scintilla, f.filename,
+          m_ShaderDetails->debugInfo.encoding == ShaderEncoding::GLSL
+              ? lit("glsl")
+              : (m_ShaderDetails->debugInfo.encoding == ShaderEncoding::Slang ? lit("slang")
+                                                                               : lit("hlsl")));
 
       if(sel == NULL)
         sel = scintilla;
@@ -1096,7 +1230,7 @@ void ShaderViewer::debugShader(const ShaderReflection *shader, ResourceId pipeli
 
         // we do updateDebugging() again because the first call finds the scintilla for the current
         // source file, the second time jumps to it.
-        if(preferSourceDebug && !m_States.empty())
+        if(preferSourceDebug)
         {
           // if we're not on a source line, move forward to the first source line
           while(!m_CurInstructionScintilla)
@@ -1255,7 +1389,7 @@ void ShaderViewer::debugShader(const ShaderReflection *shader, ResourceId pipeli
           name = s.varName;
 
         if(multipleStreams)
-          name = QFormatStr("Stream %1 : %2").arg(s.stream).arg(name);
+          name = tr("Stream %1 : %2").arg(s.stream).arg(name);
         if(s.perPrimitiveRate)
           name += tr(" (Per-Prim)");
 
@@ -1410,7 +1544,7 @@ void ShaderViewer::UpdateBookmarkMenu(QMenu *menu, QAction *nextAction, QAction 
     }
     else if(textLine.isEmpty())
     {
-      textLine = lit("(empty)");
+      textLine = tr("(empty)");
     }
 
     QString name = QFormatStr("%1:%2 - %3").arg(filename).arg(lineNumber + 1).arg(textLine);
@@ -1455,7 +1589,7 @@ void ShaderViewer::updateWindowTitle()
                        .arg(m_Ctx.CurPipelineState().Abbrev(m_ShaderDetails->stage));
 
     if(m_Trace)
-      setWindowTitle(QFormatStr("Debugging %1 - %2").arg(shaderName).arg(m_DebugContext));
+      setWindowTitle(tr("Debugging %1 - %2").arg(shaderName).arg(m_DebugContext));
     else
       setWindowTitle(shaderName);
   }
@@ -1651,9 +1785,9 @@ ScintillaEdit *ShaderViewer::AddFileScintilla(const QString &name, const QString
   scintilla->setWindowTitle(name);
   ((QWidget *)scintilla)->setProperty("name", name);
 
-  QObject::connect(scintilla, &ScintillaEdit::keyPressed, [this, scintilla](QKeyEvent *ev) {
-    m_FindReplace->handleEditorKeypress(scintilla, ev);
-  });
+  registerTextAttachmentEditor(scintilla);
+
+  QObject::connect(scintilla, &ScintillaEdit::keyPressed, this, &ShaderViewer::readonly_keyPressed);
 
   ToolWindowManager::AreaReference ref(ToolWindowManager::EmptySpace);
 
@@ -1674,6 +1808,7 @@ ScintillaEdit *ShaderViewer::AddFileScintilla(const QString &name, const QString
 ScintillaEdit *ShaderViewer::MakeEditor(const QString &name, const QString &text, int lang)
 {
   ScintillaEdit *ret = new ScintillaEdit(this);
+  ret->installEventFilter(this);
 
   ret->setMarginLeft(4.0);
   ret->setMarginWidthN(1, 20.0);
@@ -1687,9 +1822,22 @@ ScintillaEdit *ShaderViewer::MakeEditor(const QString &name, const QString &text
   ret->indicSetFore(INDICATOR_REGHIGHLIGHT, SCINTILLA_COLOUR(0, 100, 0));
   ret->indicSetStyle(INDICATOR_REGHIGHLIGHT, INDIC_ROUNDBOX);
 
-  if(m_FindReplace)
-    m_FindReplace->configureFindIndicator(ret);
+  // set up find result highlight style
+  ret->indicSetFore(INDICATOR_FINDRESULT, SCINTILLA_COLOUR(200, 200, 64));
+  ret->indicSetStyle(INDICATOR_FINDRESULT, INDIC_FULLBOX);
+  ret->indicSetAlpha(INDICATOR_FINDRESULT, 50);
+  ret->indicSetOutlineAlpha(INDICATOR_FINDRESULT, 80);
 
+  QColor highlightColor = palette().color(QPalette::Highlight).toRgb();
+
+  ret->indicSetFore(
+      INDICATOR_FINDALLHIGHLIGHT,
+      SCINTILLA_COLOUR(highlightColor.red(), highlightColor.green(), highlightColor.blue()));
+  ret->indicSetStyle(INDICATOR_FINDALLHIGHLIGHT, INDIC_FULLBOX);
+  ret->indicSetAlpha(INDICATOR_FINDALLHIGHLIGHT, 120);
+  ret->indicSetOutlineAlpha(INDICATOR_FINDALLHIGHLIGHT, 180);
+
+  // C# Highlight for bookmarks
   // C# Highlight for bookmarks
   ret->markerSetBack(BOOKMARK_MARKER, SCINTILLA_COLOUR(51, 153, 255));
   ret->markerDefine(BOOKMARK_MARKER, SC_MARK_BOOKMARK);
@@ -1725,12 +1873,321 @@ void ShaderViewer::SetTextAndUpdateMargin0(ScintillaEdit *sc, const QString &tex
   sc->setMarginWidthN(0, int(width));
 }
 
+void ShaderViewer::registerTextAttachmentEditor(ScintillaEdit *editor)
+{
+  if(!editor)
+    return;
+
+  QObject::connect(editor, &ScintillaEdit::buttonPressed, this,
+                   [this, editor](QMouseEvent *event) {
+                     if(event->button() == Qt::LeftButton)
+                     {
+                       m_TextAttachmentSelecting = true;
+                       if(m_TextAttachmentEditor == editor)
+                         m_AddToChatButton->hide();
+                     }
+                   });
+  QObject::connect(editor, &ScintillaEdit::buttonReleased, this,
+                   [this, editor](QMouseEvent *event) {
+                     if(event->button() == Qt::LeftButton)
+                     {
+                       m_TextAttachmentSelecting = false;
+                       updateTextAttachmentSelection(editor);
+                     }
+                   });
+  QObject::connect(editor, &ScintillaEdit::updateUi, this,
+                   [this, editor]() { updateTextAttachmentSelection(editor); });
+  QObject::connect(editor, &ScintillaEdit::horizontalScrolled, this,
+                   [this, editor](int) {
+                     if(m_TextAttachmentEditor == editor)
+                       updateTextAttachmentButtonGeometry();
+                   });
+  QObject::connect(editor, &ScintillaEdit::verticalScrolled, this, [this, editor](int) {
+    if(m_TextAttachmentEditor == editor)
+      updateTextAttachmentButtonGeometry();
+  });
+}
+
+ShaderViewer::TextAttachmentSelection ShaderViewer::captureTextAttachmentSelection(
+    ScintillaEdit *editor) const
+{
+  TextAttachmentSelection selection;
+  if(!editor || editor->selectionEmpty())
+    return selection;
+
+  sptr_t start = editor->selectionStart();
+  sptr_t end = editor->selectionEnd();
+  if(end < start)
+    qSwap(start, end);
+
+  selection.start = start;
+  selection.end = end;
+
+  selection.text = QString::fromUtf8(editor->getSelText());
+  if(selection.text.isEmpty())
+    return TextAttachmentSelection();
+
+  const sptr_t finalCharacter = end > start ? editor->positionBefore(end) : end;
+  const int firstLine = int(editor->lineFromPosition(start)) + 1;
+  const int lastLine = int(editor->lineFromPosition(finalCharacter)) + 1;
+  const int firstColumn = int(editor->column(start)) + 1;
+  const int lastColumn = int(editor->column(finalCharacter)) + 1;
+
+  QString sourceName;
+  QString displayName;
+  QString originKind;
+  if(editor == m_DisassemblyView)
+  {
+    sourceName = tr("Disassembly");
+    displayName = sourceName;
+    originKind = lit("shader-disassembly-selection");    // i18n-ignore: attachment context ID
+    selection.source =
+        tr("Shader disassembly, lines %1-%2").arg(firstLine).arg(lastLine);
+  }
+  else
+  {
+    sourceName = editor->QWidget::property("filename").toString();
+    if(sourceName.isEmpty())
+      sourceName = editor->QWidget::property("name").toString();
+    if(sourceName.isEmpty())
+      sourceName = editor->windowTitle();
+
+    displayName = QFileInfo(sourceName).fileName();
+    originKind = lit("shader-source-selection");    // i18n-ignore: attachment context ID
+    selection.source =
+        tr("Shader source %1, lines %2-%3").arg(displayName).arg(firstLine).arg(lastLine);
+  }
+
+  selection.title = tr("Shader selection: %1").arg(displayName);
+
+  // i18n-ignore: Everything below is the versioned attachment context wire protocol. User-visible
+  // source names remain data, while field names, schema IDs, relation kinds, and panel IDs must be
+  // stable across UI languages.
+  QJsonObject context;
+  // i18n-ignore: Stable attachment context schema field and version ID.
+  context[lit("schema")] = lit("replaylab-attachment-context/v1");
+
+  QJsonObject origin;
+  origin[lit("kind")] = originKind;    // i18n-ignore: attachment context field
+  // i18n-ignore: Stable attachment context field and panel ID.
+  origin[lit("panel")] = lit("shader-viewer");
+  // Keep machine-local absolute paths out of provider-visible context. sourceId remains stable for
+  // Host-side correlation, while sourceName is a human-readable leaf name only.
+  origin[lit("sourceName")] = displayName;    // i18n-ignore: attachment context field
+  QJsonObject range;
+  range[lit("lineStart")] = firstLine;    // i18n-ignore: attachment context field
+  range[lit("columnStart")] = firstColumn;    // i18n-ignore: attachment context field
+  range[lit("lineEnd")] = lastLine;    // i18n-ignore: attachment context field
+  range[lit("columnEnd")] = lastColumn;    // i18n-ignore: attachment context field
+  origin[lit("range")] = range;    // i18n-ignore: attachment context field
+
+  ResourceId shaderId = m_EditingShader;
+  if(m_ShaderDetails)
+    shaderId = m_ShaderDetails->resourceId;
+  const QString shaderIdText = ToQStr(shaderId);
+  const QByteArray sourceIdentity =
+      (originKind + lit("\n") + shaderIdText + lit("\n") + sourceName).toUtf8();
+  // i18n-ignore: Stable attachment context field and opaque source-ID prefix.
+  origin[lit("sourceId")] = lit("shader-source-") +
+      QString::fromLatin1(
+          QCryptographicHash::hash(sourceIdentity, QCryptographicHash::Sha256).toHex());
+  context[lit("origin")] = origin;    // i18n-ignore: attachment context field
+
+  if(m_Ctx.IsCaptureLoaded())
+  {
+    QJsonObject capture;
+    capture[lit("eventId")] = int(m_Ctx.CurEvent());    // i18n-ignore: attachment context field
+    capture[lit("selectedEventId")] =
+        int(m_Ctx.CurSelectedEvent());    // i18n-ignore: attachment context field
+    context[lit("capture")] = capture;    // i18n-ignore: attachment context field
+  }
+
+  QJsonObject shader;
+  shader[lit("stage")] = ToQStr(m_Stage);    // i18n-ignore: attachment context field
+  if(shaderId != ResourceId())
+    shader[lit("resourceId")] = shaderIdText;    // i18n-ignore: attachment context field
+  const QString entryPoint =
+      m_ShaderDetails ? QString(m_ShaderDetails->entryPoint) : ui->entryFunc->text();
+  if(!entryPoint.isEmpty())
+    shader[lit("entryPoint")] = entryPoint;    // i18n-ignore: attachment context field
+  if(m_ShaderDetails && !m_ShaderDetails->rawBytes.empty() &&
+     m_ShaderDetails->rawBytes.size() <= size_t(INT_MAX))
+  {
+    const QByteArray rawBytes(
+        reinterpret_cast<const char *>(m_ShaderDetails->rawBytes.data()),
+        int(m_ShaderDetails->rawBytes.size()));
+    // i18n-ignore: Stable attachment context field for raw Shader identity.
+    shader[lit("rawSha256")] = QString::fromLatin1(
+        QCryptographicHash::hash(rawBytes, QCryptographicHash::Sha256).toHex());
+  }
+  context[lit("shader")] = shader;    // i18n-ignore: attachment context field
+
+  // A relation is only emitted when the current host pipeline proves that this exact shader is
+  // bound at the selected stage. It is still an association hint: AgentHost must re-resolve it
+  // against the frozen capture before using it as evidence or tool authority.
+  if(m_Ctx.IsCaptureLoaded() && shaderId != ResourceId() &&
+     m_Ctx.CurPipelineState().GetShader(m_Stage) == shaderId)
+  {
+    ResourceId pipelineId = m_Pipeline;
+    if(pipelineId == ResourceId())
+    {
+      pipelineId = m_Stage == ShaderStage::Compute
+                       ? m_Ctx.CurPipelineState().GetComputePipelineObject()
+                       : m_Ctx.CurPipelineState().GetGraphicsPipelineObject();
+    }
+    const QString pipelineIdText = ToQStr(pipelineId);
+    const QString relationIdentity =
+        QFormatStr("%1\n%2\n%3\n%4")
+            .arg(m_Ctx.CurEvent())
+            .arg(shaderIdText)
+            .arg(ToQStr(m_Stage))
+            .arg(pipelineIdText);
+    QJsonObject relation;
+    // i18n-ignore: Stable attachment relation field and opaque relation-ID prefix.
+    relation[lit("id")] = lit("shader-binding-") +
+        QString::fromLatin1(QCryptographicHash::hash(relationIdentity.toUtf8(),
+                                                     QCryptographicHash::Sha256)
+                               .toHex());
+    // i18n-ignore: Stable attachment relation field and relation-kind ID.
+    relation[lit("kind")] = lit("bound-at-event");
+    relation[lit("targetId")] = pipelineIdText;    // i18n-ignore: attachment relation field
+    relation[lit("usage")] =
+        QString(m_Ctx.CurPipelineState().Abbrev(m_Stage));    // i18n-ignore: relation API stage ID
+    context[lit("relations")] = QJsonArray({relation});    // i18n-ignore: context relation field
+  }
+
+  selection.contextJSON = QString::fromUtf8(QJsonDocument(context).toJson(QJsonDocument::Compact));
+  return selection;
+}
+
+void ShaderViewer::updateTextAttachmentSelection(ScintillaEdit *editor)
+{
+  if(m_TextAttachmentSelecting)
+  {
+    m_AddToChatButton->hide();
+    return;
+  }
+
+  sptr_t start = editor->selectionStart();
+  sptr_t end = editor->selectionEnd();
+  if(end < start)
+    qSwap(start, end);
+  if(m_TextAttachmentEditor == editor && m_TextAttachmentSelection.isValid() &&
+     m_TextAttachmentSelection.start == start && m_TextAttachmentSelection.end == end)
+  {
+    updateTextAttachmentButtonGeometry();
+    return;
+  }
+
+  const TextAttachmentSelection selection = captureTextAttachmentSelection(editor);
+  if(!selection.isValid() || !editor->isVisible())
+  {
+    if(m_TextAttachmentEditor == editor)
+    {
+      m_TextAttachmentEditor.clear();
+      m_TextAttachmentSelection = TextAttachmentSelection();
+      m_AddToChatButton->hide();
+    }
+    return;
+  }
+
+  m_TextAttachmentEditor = editor;
+  m_TextAttachmentSelection = selection;
+  updateTextAttachmentButtonGeometry();
+}
+
+void ShaderViewer::updateTextAttachmentButtonGeometry()
+{
+  ScintillaEdit *editor = m_TextAttachmentEditor;
+  if(!m_AddToChatButton || !editor || !editor->isVisible() ||
+     !m_TextAttachmentSelection.isValid() || m_ContextActive)
+  {
+    if(m_AddToChatButton)
+      m_AddToChatButton->hide();
+    return;
+  }
+
+  QWidget *viewport = editor->viewport();
+  const sptr_t caret = editor->currentPos();
+  const int line = int(editor->lineFromPosition(caret));
+  const QPoint caretPoint(int(editor->pointXFromPosition(caret)),
+                          int(editor->pointYFromPosition(caret)));
+
+  if(caretPoint.y() < 0 || caretPoint.y() >= viewport->height())
+  {
+    m_AddToChatButton->hide();
+    return;
+  }
+
+  m_AddToChatButton->adjustSize();
+  const QRect viewportRect(viewport->mapTo(this, QPoint(0, 0)), viewport->size());
+  int x = viewportRect.left() + caretPoint.x() + 6;
+  int y = viewportRect.top() + caretPoint.y() + int(editor->textHeight(line)) + 4;
+
+  if(y + m_AddToChatButton->height() > viewportRect.bottom() - 4)
+    y = viewportRect.top() + caretPoint.y() - m_AddToChatButton->height() - 4;
+
+  const int maxX = qMax(viewportRect.left() + 4,
+                        viewportRect.right() - m_AddToChatButton->width() - 4);
+  const int maxY = qMax(viewportRect.top() + 4,
+                        viewportRect.bottom() - m_AddToChatButton->height() - 4);
+  x = qBound(viewportRect.left() + 4, x, maxX);
+  y = qBound(viewportRect.top() + 4, y, maxY);
+
+  m_AddToChatButton->move(x, y);
+  m_AddToChatButton->show();
+  m_AddToChatButton->raise();
+}
+
+void ShaderViewer::addTextAttachmentToChat(const TextAttachmentSelection &selection)
+{
+  if(!selection.isValid())
+    return;
+
+  m_Ctx.AddTextToAIAssistant(selection.title, selection.text, selection.source,
+                             selection.contextJSON);
+}
+
+void ShaderViewer::readonly_keyPressed(QKeyEvent *event)
+{
+  if(event->key() == Qt::Key_F && (event->modifiers() & Qt::ControlModifier))
+  {
+    m_FindReplace->setReplaceMode(false);
+    SetFindTextFromCurrentWord();
+    on_findReplace_clicked();
+    event->accept();
+  }
+
+  if(event->key() == Qt::Key_F3)
+  {
+    if(event->modifiers() & Qt::ControlModifier)
+      SetFindTextFromCurrentWord();
+    const bool down = (event->modifiers() & Qt::ShiftModifier) == 0;
+    m_FindReplace->setDirection(down ? FindReplace::Down : FindReplace::Up);
+    find(down);
+    event->accept();
+  }
+}
+
+void ShaderViewer::editable_keyPressed(QKeyEvent *event)
+{
+  if(event->key() == Qt::Key_H && (event->modifiers() & Qt::ControlModifier))
+  {
+    m_FindReplace->setReplaceMode(true);
+    SetFindTextFromCurrentWord();
+    on_findReplace_clicked();
+    event->accept();
+  }
+}
+
 void ShaderViewer::debug_contextMenu(const QPoint &pos)
 {
   m_ContextActive = true;
+  m_AddToChatButton->hide();
   hideVariableTooltip();
 
   ScintillaEdit *edit = qobject_cast<ScintillaEdit *>(QObject::sender());
+  const TextAttachmentSelection textAttachment = captureTextAttachmentSelection(edit);
 
   bool isDisasm = (edit == m_DisassemblyView);
 
@@ -1836,6 +2293,14 @@ void ShaderViewer::debug_contextMenu(const QPoint &pos)
   contextMenu.addAction(&watchExpr);
   contextMenu.addSeparator();
 
+  QAction addToChat(tr("Add to chat"), this);
+  addToChat.setEnabled(textAttachment.isValid());
+  QObject::connect(&addToChat, &QAction::triggered, this,
+                   [this, textAttachment]() { addTextAttachmentToChat(textAttachment); });
+
+  contextMenu.addAction(&addToChat);
+  contextMenu.addSeparator();
+
   QAction copyText(tr("Copy"), this);
   QAction selectAll(tr("Select All"), this);
 
@@ -1852,6 +2317,7 @@ void ShaderViewer::debug_contextMenu(const QPoint &pos)
   RDDialog::show(&contextMenu, edit->viewport()->mapToGlobal(pos));
 
   m_ContextActive = false;
+  updateTextAttachmentSelection(edit);
 }
 
 void ShaderViewer::variables_contextMenu(const QPoint &pos)
@@ -2166,7 +2632,8 @@ void ShaderViewer::disassemble_typeChanged(int index)
   {
     if(targetStr == targetName(disasm))
     {
-      ShaderToolOutput out = disasm.DisassembleShader(this, m_ShaderDetails, "");
+      const auto shaderDetails = m_ShaderDetails;
+      ShaderToolOutput out = disasm.DisassembleShader(this, shaderDetails.get(), "");
 
       rdcstr text;
 
@@ -2204,12 +2671,14 @@ void ShaderViewer::disassemble_typeChanged(int index)
   }
 
   QPointer<ShaderViewer> me(this);
+  const auto shaderDetails = m_ShaderDetails;
+  const ResourceId pipeline = m_Pipeline;
 
-  m_Ctx.Replay().AsyncInvoke([me, this, targetStr](IReplayController *r) {
+  m_Ctx.Replay().AsyncInvoke([me, this, targetStr, shaderDetails, pipeline](IReplayController *r) {
     if(!me)
       return;
 
-    rdcstr disasm = r->DisassembleShader(m_Pipeline, m_ShaderDetails, targetStr);
+    rdcstr disasm = r->DisassembleShader(pipeline, shaderDetails.get(), targetStr);
 
     if(!me)
       return;
@@ -2503,7 +2972,7 @@ bool ShaderViewer::IsFirstState() const
 
 bool ShaderViewer::IsLastState() const
 {
-  return m_CurrentStateIdx == m_States.size() - 1 || m_States.empty();
+  return m_CurrentStateIdx == m_States.size() - 1;
 }
 
 const ShaderDebugState &ShaderViewer::GetPreviousState() const
@@ -2727,10 +3196,10 @@ void ShaderViewer::applyBackwardsChange()
       if(c.after.name.empty())
       {
         if((c.before.type == VarType::ReadOnlyResource) ||
-           (c.before.type == VarType::ReadWriteResource) || (c.before.type == VarType::ConstantBlock))
+           (c.before.type == VarType::ReadWriteResource))
           check = false;
         if((c.after.type == VarType::ReadOnlyResource) ||
-           (c.after.type == VarType::ReadWriteResource) || (c.after.type == VarType::ConstantBlock))
+           (c.after.type == VarType::ReadWriteResource))
           check = false;
       }
       if(check)
@@ -2830,10 +3299,10 @@ void ShaderViewer::applyForwardsChange()
       if(c.before.name.empty())
       {
         if((c.before.type == VarType::ReadOnlyResource) ||
-           (c.before.type == VarType::ReadWriteResource) || (c.before.type == VarType::ConstantBlock))
+           (c.before.type == VarType::ReadWriteResource))
           check = false;
         if((c.after.type == VarType::ReadOnlyResource) ||
-           (c.after.type == VarType::ReadWriteResource) || (c.after.type == VarType::ConstantBlock))
+           (c.after.type == VarType::ReadWriteResource))
           check = false;
       }
 
@@ -2916,38 +3385,17 @@ QString ShaderViewer::stringRep(const ShaderVariable &var, uint32_t row)
   if(type == VarType::Unknown)
     type = ui->intView->isChecked() ? VarType::SInt : VarType::Float;
 
-  if(type == VarType::ConstantBlock)
-  {
-    rdcarray<UsedDescriptor> &resList = m_Constants;
-    int32_t bindIdx = -1;
-    if(var.IsDirectAccess())
-    {
-      ShaderDirectAccess access = var.GetDirectAccess();
-      bindIdx = resList.indexOf(access);
-    }
-    else
-    {
-      ShaderBindIndex varBind = var.GetBindIndex();
-      bindIdx = resList.indexOf(varBind);
-    }
-    if(bindIdx >= 0)
-    {
-      const UsedDescriptor &res = resList[bindIdx];
-      return ToQStr(res.descriptor.resource);
-    }
-  }
-
   if(type == VarType::ReadOnlyResource || type == VarType::ReadWriteResource ||
      type == VarType::Sampler)
   {
-    const rdcarray<UsedDescriptor> *pResList = &m_Samplers;
+    rdcarray<UsedDescriptor> resList;
 
     if(type == VarType::ReadOnlyResource)
-      pResList = &m_ReadOnlyResources;
+      resList = m_ReadOnlyResources;
     else if(type == VarType::ReadWriteResource)
-      pResList = &m_ReadWriteResources;
-
-    const rdcarray<UsedDescriptor> &resList = *pResList;
+      resList = m_ReadWriteResources;
+    else if(type == VarType::Sampler)
+      resList = m_Ctx.CurPipelineState().GetSamplers(m_Stage);
 
     ShaderBindIndex varBind;
     int32_t bindIdx = -1;
@@ -3267,8 +3715,8 @@ QString ShaderViewer::getRegNames(const RDTreeWidgetItem *item, uint32_t swizzle
     return ret;
   }
 
-  if(mapping.type == VarType::ConstantBlock || mapping.type == VarType::Sampler ||
-     mapping.type == VarType::ReadOnlyResource || mapping.type == VarType::ReadWriteResource)
+  if(mapping.type == VarType::Sampler || mapping.type == VarType::ReadOnlyResource ||
+     mapping.type == VarType::ReadWriteResource)
   {
     const ShaderVariable *reg = GetDebugVariable(mapping.variables[0]);
 
@@ -3278,28 +3726,35 @@ QString ShaderViewer::getRegNames(const RDTreeWidgetItem *item, uint32_t swizzle
 
     ret = reg->name;
 
-    ShaderBindIndex bind = reg->GetBindIndex();
-
-    if(!reg->IsDirectAccess())
+    if(mapping.type == VarType::Sampler)
     {
-      if(mapping.type == VarType::ConstantBlock)
+      if(!reg->IsDirectAccess())
       {
-        if(bind.category != DescriptorCategory::ConstantBlock)
-          return QString();
+        ShaderBindIndex bind = reg->GetBindIndex();
 
-        if(bind.index >= m_ShaderDetails->constantBlocks.size())
-          return QString();
-      }
-      else if(mapping.type == VarType::Sampler)
-      {
         if(bind.category != DescriptorCategory::Sampler)
           return QString();
 
         if(bind.index >= m_ShaderDetails->samplers.size())
           return QString();
+
+        const ShaderSampler &samp = m_ShaderDetails->samplers[bind.index];
+
+        if(samp.bindArraySize == ~0U)
+          return ret + lit("[unbounded]");
+
+        if(samp.bindArraySize > 1 && child != ~0U)
+          return QFormatStr("%1[%2]").arg(ret).arg(child);
       }
-      else if(mapping.type == VarType::ReadOnlyResource || mapping.type == VarType::ReadWriteResource)
+
+      return ret;
+    }
+    else if(mapping.type == VarType::ReadOnlyResource || mapping.type == VarType::ReadWriteResource)
+    {
+      if(!reg->IsDirectAccess())
       {
+        ShaderBindIndex bind = reg->GetBindIndex();
+
         if((mapping.type == VarType::ReadOnlyResource &&
             bind.category != DescriptorCategory::ReadOnlyResource) ||
            (mapping.type == VarType::ReadWriteResource &&
@@ -3311,16 +3766,21 @@ QString ShaderViewer::getRegNames(const RDTreeWidgetItem *item, uint32_t swizzle
            (mapping.type == VarType::ReadWriteResource &&
             bind.index >= m_ShaderDetails->readWriteResources.size()))
           return QString();
+
+        const ShaderResource &res = mapping.type == VarType::ReadOnlyResource
+                                        ? m_ShaderDetails->readOnlyResources[bind.index]
+                                        : m_ShaderDetails->readWriteResources[bind.index];
+
+        if(res.bindArraySize == ~0U)
+          return ret + lit("[unbounded]");
+
+        if(res.bindArraySize > 1 && child != ~0U)
+          return QFormatStr("%1[%2]").arg(ret).arg(child);
       }
 
-      uint32_t arrayIdx =
-          child < (uint32_t)item->childCount() ? item->child(child)->tag().value<uint32_t>() : child;
-      if(arrayIdx == ~0U)
-        arrayIdx = child;
-
-      if(arrayIdx != ~0U)
-        return QFormatStr("%1[%2]").arg(ret).arg(arrayIdx);
+      return ret;
     }
+
     return ret;
   }
 
@@ -3815,12 +4275,12 @@ void ShaderViewer::updateEditState()
     if(m_Ctx.IsResourceReplaced(m_EditingShader))
     {
       statusString = tr("Status: Edited Shader Active");
-      statusTooltip = tr("The replay currently has the original shader active");
+      statusTooltip = tr("The replay currently has an edited version of the shader active");
     }
     else
     {
       statusString = tr("Status: Original Shader Active");
-      statusTooltip = tr("The replay currently has an edited version of the shader active");
+      statusTooltip = tr("The replay currently has the original shader active");
 
       // if we expected it to be saved something went wrong
       if(m_Saved)
@@ -3905,7 +4365,7 @@ void ShaderViewer::updateAccessedResources()
             if(accessed)
             {
               RDTreeWidgetItem *stepNode = new RDTreeWidgetItem(
-                  {tr("Step %1").arg(m_AccessedResources[i].steps[j]), lit("Access"), lit("")});
+                  {tr("Step %1").arg(m_AccessedResources[i].steps[j]), tr("Access"), QString()});
               stepNode->setTag(QVariant::fromValue(
                   AccessedResourceTag((uint32_t)m_AccessedResources[i].steps[j])));
               if(m_CurrentStateIdx == m_AccessedResources[i].steps[j])
@@ -3947,7 +4407,7 @@ void ShaderViewer::updateAccessedResources()
             if(nodeIdx == -1)
             {
               RDTreeWidgetItem *stepNode = new RDTreeWidgetItem(
-                  {tr("Step %1").arg(m_AccessedResources[i].steps[j]), lit("Access"), lit("")});
+                  {tr("Step %1").arg(m_AccessedResources[i].steps[j]), tr("Access"), QString()});
               stepNode->setTag(QVariant::fromValue(
                   AccessedResourceTag((uint32_t)m_AccessedResources[i].steps[j])));
               if(m_CurrentStateIdx == m_AccessedResources[i].steps[j])
@@ -4137,55 +4597,23 @@ void ShaderViewer::updateDebugState()
     // sure we add any remainders here. Constants might be un-touched by reflection info
     for(int i = 0; i < m_Trace->constantBlocks.count(); i++)
     {
-      const ShaderVariable &cb = m_Trace->constantBlocks[i];
-      const rdcstr &name = cb.name;
+      rdcstr name = m_Trace->constantBlocks[i].name;
       if(varsMapped.contains(name))
         continue;
 
-      ShaderBindIndex bind = cb.GetBindIndex();
-      const ConstantBlock &res = m_ShaderDetails->constantBlocks[bind.index];
-
-      if(res.bindArraySize == ~0U)
-      {
-        RDTreeWidgetItem *node =
-            new RDTreeWidgetItem({res.name, name, lit("[unbounded]"), QString()});
-        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, name)));
-        ui->constants->addTopLevelItem(node);
-        continue;
-      }
-
-      // Special case for arrays of constant blocks which might be of the form <reg>[0], <reg>[1]
-      size_t toFind = cb.members.size();
-      if(toFind > 0)
-      {
-        for(uint32_t j = 0; j < cb.members.size(); ++j)
-        {
-          if(!cb.members[i].name.isEmpty())
-          {
-            if(cb.members[j].name[0] == '[')
-            {
-              rdcstr childname = name + cb.members[j].name;
-              if(varsMapped.contains(childname))
-                --toFind;
-            }
-          }
-        }
-        if(toFind == 0)
-          continue;
-      }
-
-      RDTreeWidgetItem *node = new RDTreeWidgetItem({name, name, lit("Constant"), QString()});
+      RDTreeWidgetItem *node = new RDTreeWidgetItem({name, name, tr("Constant"), QString()});
       node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, name)));
 
-      for(int j = 0; j < cb.members.count(); j++)
+      for(int j = 0; j < m_Trace->constantBlocks[i].members.count(); j++)
       {
-        if(cb.members[j].rows > 0 || cb.members[j].columns > 0)
+        if(m_Trace->constantBlocks[i].members[j].rows > 0 ||
+           m_Trace->constantBlocks[i].members[j].columns > 0)
         {
-          rdcstr childname = name + "." + cb.members[j].name;
+          rdcstr childname = name + "." + m_Trace->constantBlocks[i].members[j].name;
           if(!varsMapped.contains(name))
           {
-            RDTreeWidgetItem *child =
-                new RDTreeWidgetItem({name, name, lit("Constant"), stringRep(cb.members[j])});
+            RDTreeWidgetItem *child = new RDTreeWidgetItem(
+                {name, name, tr("Constant"), stringRep(m_Trace->constantBlocks[i].members[j])});
             child->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, childname)));
             node->addChild(child);
           }
@@ -4193,14 +4621,16 @@ void ShaderViewer::updateDebugState()
         else
         {
           // Check if this is a constant buffer array
-          int arrayCount = cb.members[j].members.count();
+          int arrayCount = m_Trace->constantBlocks[i].members[j].members.count();
           for(int k = 0; k < arrayCount; k++)
           {
-            if(cb.members[j].members[k].rows > 0 || cb.members[j].members[k].columns > 0)
+            if(m_Trace->constantBlocks[i].members[j].members[k].rows > 0 ||
+               m_Trace->constantBlocks[i].members[j].members[k].columns > 0)
             {
-              rdcstr childname = name + "." + cb.members[j].members[k].name;
-              RDTreeWidgetItem *child = new RDTreeWidgetItem(
-                  {name, name, lit("Constant"), stringRep(cb.members[j].members[k])});
+              rdcstr childname = name + "." + m_Trace->constantBlocks[i].members[j].members[k].name;
+              RDTreeWidgetItem *child =
+                  new RDTreeWidgetItem({name, name, tr("Constant"),
+                                        stringRep(m_Trace->constantBlocks[i].members[j].members[k])});
               node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, childname)));
 
               node->addChild(child);
@@ -4228,76 +4658,8 @@ void ShaderViewer::updateDebugState()
       if(input.rows > 0 || input.columns > 0)
       {
         RDTreeWidgetItem *node =
-            new RDTreeWidgetItem({input.name, input.name, lit("Input"), stringRep(input)});
+            new RDTreeWidgetItem({input.name, input.name, tr("Input"), stringRep(input)});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Input, input.name)));
-
-        ui->constants->addTopLevelItem(node);
-      }
-    }
-
-    const rdcarray<UsedDescriptor> &cbBinds = m_Constants;
-
-    for(int i = 0; i < m_Trace->constantBlocks.count(); i++)
-    {
-      const ShaderVariable &cb = m_Trace->constantBlocks[i];
-
-      if(varsMapped.contains(cb.name))
-        continue;
-
-      if(cb.IsDirectAccess())
-        continue;
-
-      // find all descriptors in this bind's array
-      ShaderBindIndex bind = cb.GetBindIndex();
-      bind.arrayElement = 0;
-
-      rdcarray<UsedDescriptor> descriptors;
-      for(const UsedDescriptor &a : cbBinds)
-        if(CategoryForDescriptorType(a.access.type) == bind.category && a.access.index == bind.index)
-          descriptors.push_back(a);
-
-      if(descriptors.empty())
-        continue;
-
-      const ConstantBlock &res = m_ShaderDetails->constantBlocks[bind.index];
-
-      if(res.bindArraySize == 1)
-      {
-        RDTreeWidgetItem *node = new RDTreeWidgetItem(
-            {res.name, cb.name, lit("Constant"), ToQStr(descriptors[0].descriptor.resource)});
-        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadOnlyResource, cb.name)));
-        ui->constants->addTopLevelItem(node);
-      }
-      else
-      {
-        QString sizeName;
-        uint32_t count;
-        if(res.bindArraySize == ~0U)
-        {
-          sizeName = lit("[unbounded]");
-          count = (uint32_t)descriptors.size();
-        }
-        else
-        {
-          sizeName = QFormatStr("[%1]").arg(res.bindArraySize);
-          count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
-        }
-        RDTreeWidgetItem *node = new RDTreeWidgetItem({res.name, cb.name, sizeName, QString()});
-        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, cb.name)));
-
-        for(uint32_t a = 0; a < count; a++)
-        {
-          uint32_t arrayIndex = descriptors[a].access.arrayElement;
-          QString childName = QFormatStr("%1[%2]").arg(cb.name).arg(arrayIndex);
-          RDTreeWidgetItem *child = new RDTreeWidgetItem({
-              QFormatStr("%1[%2]").arg(res.name).arg(a),
-              childName,
-              lit("Constant"),
-              ToQStr(descriptors[a].descriptor.resource),
-          });
-          child->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Constant, childName)));
-          node->addChild(child);
-        }
 
         ui->constants->addTopLevelItem(node);
       }
@@ -4315,12 +4677,14 @@ void ShaderViewer::updateDebugState()
       if(ro.IsDirectAccess())
         continue;
 
+      const rdcarray<UsedDescriptor> &resList = m_ReadOnlyResources;
+
       // find all descriptors in this bind's array
       ShaderBindIndex bind = ro.GetBindIndex();
       bind.arrayElement = 0;
 
       rdcarray<UsedDescriptor> descriptors;
-      for(const UsedDescriptor &a : roBinds)
+      for(const UsedDescriptor &a : resList)
         if(CategoryForDescriptorType(a.access.type) == bind.category && a.access.index == bind.index)
           descriptors.push_back(a);
 
@@ -4332,35 +4696,31 @@ void ShaderViewer::updateDebugState()
       if(res.bindArraySize == 1)
       {
         RDTreeWidgetItem *node = new RDTreeWidgetItem(
-            {res.name, ro.name, lit("Resource"), ToQStr(descriptors[0].descriptor.resource)});
+            {res.name, ro.name, tr("Resource"), ToQStr(descriptors[0].descriptor.resource)});
+        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadOnlyResource, ro.name)));
+        ui->constants->addTopLevelItem(node);
+      }
+      else if(res.bindArraySize == ~0U)
+      {
+        RDTreeWidgetItem *node =
+            new RDTreeWidgetItem({res.name, ro.name, tr("[unbounded]"), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadOnlyResource, ro.name)));
         ui->constants->addTopLevelItem(node);
       }
       else
       {
-        QString sizeName;
-        uint32_t count;
-        if(res.bindArraySize == ~0U)
-        {
-          sizeName = lit("[unbounded]");
-          count = (uint32_t)descriptors.size();
-        }
-        else
-        {
-          sizeName = QFormatStr("[%1]").arg(res.bindArraySize);
-          count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
-        }
-        RDTreeWidgetItem *node = new RDTreeWidgetItem({res.name, ro.name, sizeName, QString()});
+        RDTreeWidgetItem *node = new RDTreeWidgetItem(
+            {res.name, ro.name, QFormatStr("[%1]").arg(res.bindArraySize), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadOnlyResource, ro.name)));
 
+        uint32_t count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
         for(uint32_t a = 0; a < count; a++)
         {
-          uint32_t arrayIndex = descriptors[a].access.arrayElement;
-          QString childName = QFormatStr("%1[%2]").arg(ro.name).arg(arrayIndex);
+          QString childName = QFormatStr("%1[%2]").arg(ro.name).arg(a);
           RDTreeWidgetItem *child = new RDTreeWidgetItem({
               QFormatStr("%1[%2]").arg(res.name).arg(a),
               childName,
-              lit("Resource"),
+              tr("Resource"),
               ToQStr(descriptors[a].descriptor.resource),
           });
           child->setTag(
@@ -4384,12 +4744,14 @@ void ShaderViewer::updateDebugState()
       if(rw.IsDirectAccess())
         continue;
 
+      const rdcarray<UsedDescriptor> &resList = m_ReadWriteResources;
+
       // find all descriptors in this bind's array
       ShaderBindIndex bind = rw.GetBindIndex();
       bind.arrayElement = 0;
 
       rdcarray<UsedDescriptor> descriptors;
-      for(const UsedDescriptor &a : rwBinds)
+      for(const UsedDescriptor &a : resList)
         if(CategoryForDescriptorType(a.access.type) == bind.category && a.access.index == bind.index)
           descriptors.push_back(a);
 
@@ -4401,34 +4763,31 @@ void ShaderViewer::updateDebugState()
       if(res.bindArraySize == 1)
       {
         RDTreeWidgetItem *node = new RDTreeWidgetItem(
-            {res.name, rw.name, lit("Resource"), ToQStr(descriptors[0].descriptor.resource)});
+            {res.name, rw.name, tr("Resource"), ToQStr(descriptors[0].descriptor.resource)});
+        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadWriteResource, rw.name)));
+        ui->constants->addTopLevelItem(node);
+      }
+      else if(res.bindArraySize == ~0U)
+      {
+        RDTreeWidgetItem *node =
+            new RDTreeWidgetItem({res.name, rw.name, tr("[unbounded]"), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadWriteResource, rw.name)));
         ui->constants->addTopLevelItem(node);
       }
       else
       {
-        QString sizeName;
-        uint32_t count;
-        if(res.bindArraySize == ~0U)
-        {
-          sizeName = lit("[unbounded]");
-          count = (uint32_t)descriptors.size();
-        }
-        else
-        {
-          sizeName = QFormatStr("[%1]").arg(res.bindArraySize);
-          count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
-        }
-        RDTreeWidgetItem *node = new RDTreeWidgetItem({res.name, rw.name, sizeName, QString()});
+        RDTreeWidgetItem *node = new RDTreeWidgetItem(
+            {res.name, rw.name, QFormatStr("[%1]").arg(res.bindArraySize), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::ReadWriteResource, rw.name)));
+
+        uint32_t count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
         for(uint32_t a = 0; a < count; a++)
         {
-          uint32_t arrayIndex = descriptors[a].access.arrayElement;
-          QString childName = QFormatStr("%1[%2]").arg(rw.name).arg(arrayIndex);
+          QString childName = QFormatStr("%1[%2]").arg(rw.name).arg(a);
           RDTreeWidgetItem *child = new RDTreeWidgetItem({
               QFormatStr("%1[%2]").arg(res.name).arg(a),
               childName,
-              lit("RW Resource"),
+              tr("RW Resource"),
               ToQStr(descriptors[a].descriptor.resource),
           });
           child->setTag(
@@ -4440,7 +4799,7 @@ void ShaderViewer::updateDebugState()
       }
     }
 
-    const rdcarray<UsedDescriptor> &samplers = m_Samplers;
+    rdcarray<UsedDescriptor> samplers = m_Ctx.CurPipelineState().GetSamplers(m_Stage);
 
     for(int i = 0; i < m_Trace->samplers.count(); i++)
     {
@@ -4469,37 +4828,32 @@ void ShaderViewer::updateDebugState()
       if(samp.bindArraySize == 1)
       {
         RDTreeWidgetItem *node =
-            new RDTreeWidgetItem({samp.name, s.name, lit("Sampler"),
+            new RDTreeWidgetItem({samp.name, s.name, tr("Sampler"),
                                   samplerRep(samp, ~0U, descriptors[0].descriptor.resource)});
+        node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Sampler, s.name)));
+        ui->constants->addTopLevelItem(node);
+      }
+      else if(samp.bindArraySize == ~0U)
+      {
+        RDTreeWidgetItem *node =
+            new RDTreeWidgetItem({samp.name, s.name, tr("[unbounded]"), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Sampler, s.name)));
         ui->constants->addTopLevelItem(node);
       }
       else
       {
-        QString sizeName;
-        uint32_t count;
-        if(samp.bindArraySize == ~0U)
-        {
-          sizeName = lit("[unbounded]");
-          count = (uint32_t)descriptors.size();
-        }
-        else
-        {
-          sizeName = QFormatStr("[%1]").arg(samp.bindArraySize);
-          count = qMin(samp.bindArraySize, (uint32_t)descriptors.size());
-        }
-
-        RDTreeWidgetItem *node = new RDTreeWidgetItem({samp.name, s.name, sizeName, QString()});
+        RDTreeWidgetItem *node = new RDTreeWidgetItem(
+            {samp.name, s.name, QFormatStr("[%1]").arg(samp.bindArraySize), QString()});
         node->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Sampler, s.name)));
 
+        uint32_t count = qMin(samp.bindArraySize, (uint32_t)descriptors.size());
         for(uint32_t a = 0; a < count; a++)
         {
-          uint32_t arrayIndex = descriptors[a].access.arrayElement;
-          QString childName = QFormatStr("%1[%2]").arg(s.name).arg(arrayIndex);
+          QString childName = QFormatStr("%1[%2]").arg(s.name).arg(a);
           RDTreeWidgetItem *child = new RDTreeWidgetItem({
               QFormatStr("%1[%2]").arg(m_ShaderDetails->samplers[i].name).arg(a),
               childName,
-              lit("Sampler"),
+              tr("Sampler"),
               samplerRep(samp, a, descriptors[a].descriptor.resource),
           });
           child->setTag(QVariant::fromValue(VariableTag(DebugVariableType::Sampler, childName)));
@@ -5111,7 +5465,6 @@ RDTreeWidgetItem *ShaderViewer::makeSourceVariableNode(const SourceVariableMappi
 
     for(size_t i = 0; i < l.variables.size(); i++)
     {
-      bool processed = false;
       const DebugVariableReference &r = l.variables[i];
 
       baseTag.modified |= HasChanged(r.name);
@@ -5131,67 +5484,50 @@ RDTreeWidgetItem *ShaderViewer::makeSourceVariableNode(const SourceVariableMappi
         if(reg == NULL)
           continue;
 
+        typeName = tr("Sampler");
+
+        rdcarray<UsedDescriptor> samplers = m_Ctx.CurPipelineState().GetSamplers(m_Stage);
+
         if(reg->IsDirectAccess())
           continue;
 
-        typeName = lit("Sampler");
-
-        const rdcarray<UsedDescriptor> &samplers = m_Samplers;
-
         ShaderBindIndex bind = reg->GetBindIndex();
+        int32_t bindIdx = samplers.indexOf(bind);
 
-        rdcarray<UsedDescriptor> descriptors;
-        for(const UsedDescriptor &a : samplers)
-          if(CategoryForDescriptorType(a.access.type) == bind.category && a.access.index == bind.index)
-            descriptors.push_back(a);
-
-        if(descriptors.empty())
+        if(bindIdx < 0)
         {
           value = ToQStr(ResourceId());
         }
         else
         {
+          Descriptor desc = samplers[bindIdx].descriptor;
           const ShaderSampler &samp = m_ShaderDetails->samplers[bind.index];
 
           if(samp.bindArraySize == 1)
           {
-            value = samplerRep(samp, ~0U, descriptors[0].descriptor.resource);
+            value = samplerRep(samp, ~0U, desc.resource);
+          }
+          else if(samp.bindArraySize == ~0U)
+          {
+            typeName = tr("[unbounded]");
+            value = QString();
           }
           else
           {
-            QString childTypeName = typeName;
-            uint32_t count;
-            if(samp.bindArraySize == ~0U)
-            {
-              typeName = lit("[unbounded]");
-              count = (uint32_t)descriptors.size();
-            }
-            else
-            {
-              typeName = QFormatStr("[%1]").arg(samp.bindArraySize);
-              count = qMin(samp.bindArraySize, (uint32_t)descriptors.size());
-            }
-
-            for(uint32_t a = 0; a < count; a++)
-            {
-              uint32_t arrayIndex = descriptors[a].access.arrayElement;
-              QString childName = QFormatStr("%1[%2]").arg(localName).arg(arrayIndex);
-              RDTreeWidgetItem *child = new RDTreeWidgetItem({
-                  childName,
+            for(uint32_t a = 0; a < samp.bindArraySize; a++)
+              children.push_back(new RDTreeWidgetItem({
+                  QFormatStr("%1[%2]").arg(localName).arg(a),
                   QString(),
-                  childTypeName,
-                  samplerRep(samp, arrayIndex, descriptors[a].descriptor.resource),
-              });
-              child->setTag(QVariant::fromValue(arrayIndex));
-              children.push_back(child);
-            }
+                  typeName,
+                  samplerRep(samp, a, desc.resource),
+              }));
 
-            childCount += count;
+            childCount += samp.bindArraySize;
 
+            typeName = QFormatStr("[%1]").arg(samp.bindArraySize);
             value = QString();
           }
         }
-        processed = true;
       }
       else if(r.type == DebugVariableType::ReadOnlyResource ||
               r.type == DebugVariableType::ReadWriteResource)
@@ -5206,7 +5542,7 @@ RDTreeWidgetItem *ShaderViewer::makeSourceVariableNode(const SourceVariableMappi
         if(reg->IsDirectAccess())
           continue;
 
-        typeName = isReadOnlyResource ? lit("Resource") : lit("RW Resource");
+        typeName = isReadOnlyResource ? tr("Resource") : tr("RW Resource");
 
         const rdcarray<UsedDescriptor> &resList =
             isReadOnlyResource ? m_ReadOnlyResources : m_ReadWriteResources;
@@ -5234,112 +5570,30 @@ RDTreeWidgetItem *ShaderViewer::makeSourceVariableNode(const SourceVariableMappi
           {
             value = ToQStr(descriptors[0].descriptor.resource);
           }
-          else
+          else if(res.bindArraySize == ~0U)
           {
-            QString childTypeName = typeName;
-            uint32_t count;
-            if(res.bindArraySize == ~0U)
-            {
-              typeName = lit("[unbounded]");
-              count = (uint32_t)descriptors.size();
-            }
-            else
-            {
-              typeName = QFormatStr("[%1]").arg(res.bindArraySize);
-              count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
-            }
-
-            for(uint32_t a = 0; a < count; a++)
-            {
-              uint32_t arrayIndex = descriptors[a].access.arrayElement;
-              QString childName = QFormatStr("%1[%2]").arg(localName).arg(arrayIndex);
-              RDTreeWidgetItem *child = new RDTreeWidgetItem({
-                  childName,
-                  QString(),
-                  childTypeName,
-                  ToQStr(descriptors[a].descriptor.resource),
-              });
-              child->setTag(QVariant::fromValue(arrayIndex));
-              children.push_back(child);
-            }
-
-            childCount += count;
-
+            typeName = tr("[unbounded]");
             value = QString();
           }
-        }
-        processed = true;
-      }
-      else if(r.type == DebugVariableType::Constant)
-      {
-        const ShaderVariable *reg = GetDebugVariable(r);
-        if(reg == NULL)
-          continue;
-
-        if(reg->IsDirectAccess())
-          continue;
-
-        typeName = lit("Constant");
-
-        const rdcarray<UsedDescriptor> &cbBinds = m_Constants;
-
-        // find all descriptors in this bind's array
-        ShaderBindIndex bind = reg->GetBindIndex();
-        bind.arrayElement = 0;
-
-        rdcarray<UsedDescriptor> descriptors;
-        for(const UsedDescriptor &a : cbBinds)
-          if(CategoryForDescriptorType(a.access.type) == bind.category && a.access.index == bind.index)
-            descriptors.push_back(a);
-
-        if(descriptors.empty())
-        {
-          processed = false;
-        }
-        else
-        {
-          processed = true;
-          const ConstantBlock &cb = m_ShaderDetails->constantBlocks[bind.index];
-          if(cb.bindArraySize == 1)
-          {
-            value = ToQStr(descriptors[0].descriptor.resource);
-          }
           else
           {
-            QString childTypeName = typeName;
-            uint32_t count;
-            if(cb.bindArraySize == ~0U)
-            {
-              typeName = lit("[unbounded]");
-              count = (uint32_t)descriptors.size();
-            }
-            else
-            {
-              typeName = QFormatStr("[%1]").arg(cb.bindArraySize);
-              count = qMin(cb.bindArraySize, (uint32_t)descriptors.size());
-            }
-
+            uint32_t count = qMin(res.bindArraySize, (uint32_t)descriptors.size());
             for(uint32_t a = 0; a < count; a++)
-            {
-              uint32_t arrayIndex = descriptors[a].access.arrayElement;
-              QString childName = QFormatStr("%1[%2]").arg(localName).arg(arrayIndex);
-              RDTreeWidgetItem *child = new RDTreeWidgetItem({
-                  childName,
+              children.push_back(new RDTreeWidgetItem({
+                  QFormatStr("%1[%2]").arg(localName).arg(a),
                   QString(),
-                  childTypeName,
+                  typeName,
                   ToQStr(descriptors[a].descriptor.resource),
-              });
-              child->setTag(QVariant::fromValue(arrayIndex));
-              children.push_back(child);
-            }
+              }));
 
-            childCount += count;
+            childCount += res.bindArraySize;
 
+            typeName = QFormatStr("[%1]").arg(res.bindArraySize);
             value = QString();
           }
         }
       }
-      if(!processed)
+      else
       {
         const ShaderVariable *reg = GetDebugVariable(r);
 
@@ -5490,7 +5744,7 @@ RDTreeWidgetItem *ShaderViewer::makeAccessedResourceNode(const ShaderVariable &v
   {
     DescriptorCategory category = DescriptorCategory::Unknown;
     int32_t bindIdx = -1;
-    typeName = lit("Resource");
+    typeName = tr("Resource");
     if(!v.IsDirectAccess())
     {
       category = bp.category;
@@ -5510,7 +5764,7 @@ RDTreeWidgetItem *ShaderViewer::makeAccessedResourceNode(const ShaderVariable &v
   {
     DescriptorCategory category = DescriptorCategory::Unknown;
     int32_t bindIdx = -1;
-    typeName = lit("RW Resource");
+    typeName = tr("RW Resource");
     if(!v.IsDirectAccess())
     {
       category = bp.category;
@@ -5880,6 +6134,46 @@ void ShaderViewer::ShowErrors(const rdcstr &errors)
   updateEditState();
 }
 
+void ShaderViewer::SetExplanatoryMode(const rdcstr &reason)
+{
+  m_ExplanatoryMode = true;
+  m_ExplanatoryReason = reason;
+
+  // Break every mutation callback as a second line of defence. The explanatory viewer is normally
+  // created with a null ResourceId already, but neither a future caller nor an F5 shortcut should
+  // be able to route this representation into BuildTargetShader/ReplaceResource.
+  m_SaveCallback = nullptr;
+  m_RevertCallback = nullptr;
+  m_ModifyCallback = nullptr;
+
+  for(ScintillaEdit *scintilla : m_Scintillas)
+    if(scintilla)
+      scintilla->setReadOnly(true);
+
+  ui->refresh->setText(tr("Explanatory only"));
+  ui->refresh->setToolTip(
+      tr("This representation is not executable shader source and cannot be applied."));
+  ui->refresh->setEnabled(false);
+  ui->refresh->hide();
+  ui->unrefresh->hide();
+  ui->resetEdits->hide();
+  ui->snippets->hide();
+
+  ui->entryFunc->setReadOnly(true);
+  ui->entryFunc->setEnabled(false);
+  ui->encoding->setEnabled(false);
+  ui->compileTool->setEnabled(false);
+  ui->toolCommandLine->setReadOnly(true);
+  ui->toolCommandLine->setEnabled(false);
+  ui->compilationGroup->hide();
+
+  ui->editStatusLabel->setText(tr("Status: Explanatory Representation (Apply Disabled)"));
+  ui->editStatusLabel->setToolTip(reason);
+  ui->editStatusLabel->show();
+
+  ShowErrors(reason);
+}
+
 void ShaderViewer::AddWatch(const rdcstr &variable)
 {
   if(variable.isEmpty())
@@ -5907,7 +6201,7 @@ rdcstrpairs ShaderViewer::GetCurrentFileContents()
   for(ScintillaEdit *s : m_Scintillas)
   {
     // don't include the disassembly view
-    if(m_DisassemblyView == s)
+    if(m_DisassemblyView == s || ((QWidget *)s)->property("shaderNavigationOnly").toBool())
       continue;
 
     QWidget *w = (QWidget *)s;
@@ -6217,6 +6511,33 @@ layout (binding = RD_UINT_2DMS_BINDING) uniform usampler2DMS texUInt2DMS;
 
 bool ShaderViewer::eventFilter(QObject *watched, QEvent *event)
 {
+  if(event->type() == QEvent::FocusIn)
+  {
+    ScintillaEdit *focusedEditor = qobject_cast<ScintillaEdit *>(watched);
+    if(focusedEditor)
+    {
+      m_FindEditor = focusedEditor;
+      if(m_Scintillas.contains(focusedEditor))
+        updateTextAttachmentSelection(focusedEditor);
+    }
+  }
+
+  if((event->type() == QEvent::Resize || event->type() == QEvent::Move ||
+      event->type() == QEvent::Show) &&
+     qobject_cast<ScintillaEdit *>(watched))
+  {
+    updateFindOverlayGeometry();
+
+    ScintillaEdit *editor = qobject_cast<ScintillaEdit *>(watched);
+    if(m_Scintillas.contains(editor) && !editor->selectionEmpty())
+      updateTextAttachmentSelection(editor);
+    else if(m_TextAttachmentEditor == editor)
+      updateTextAttachmentButtonGeometry();
+  }
+
+  if(event->type() == QEvent::Hide && m_TextAttachmentEditor == watched)
+    m_AddToChatButton->hide();
+
   if(event->type() == QEvent::ToolTip)
   {
     QHelpEvent *he = (QHelpEvent *)event;
@@ -6242,6 +6563,9 @@ bool ShaderViewer::eventFilter(QObject *watched, QEvent *event)
 
 void ShaderViewer::MarkModification()
 {
+  if(m_ExplanatoryMode)
+    return;
+
   if(m_ModifyCallback)
     m_ModifyCallback(this, false);
 
@@ -6424,7 +6748,64 @@ ShaderEncoding ShaderViewer::currentEncoding()
 
 void ShaderViewer::on_findReplace_clicked()
 {
-  m_FindReplace->raiseOrShow();
+  ScintillaEdit *focusedEditor = qobject_cast<ScintillaEdit *>(QApplication::focusWidget());
+  if(focusedEditor)
+    m_FindEditor = focusedEditor;
+  else if(!m_FindEditor || !m_FindEditor->isVisible())
+    m_FindEditor = currentScintilla();
+
+  m_FindReplace->show();
+  updateFindOverlayGeometry();
+  m_FindReplace->raise();
+  m_FindReplace->takeFocus();
+  performIncrementalFind();
+}
+
+void ShaderViewer::updateFindOverlayGeometry()
+{
+  if(!m_FindReplace || !m_FindReplace->isVisible())
+    return;
+
+  QWidget *target = currentScintilla();
+  if(!target)
+    target = ui->docking;
+
+  const int margin = 8;
+  const int availableWidth = qMax(320, target->width() - margin * 2);
+  m_FindReplace->setFixedWidth(qMin(720, availableWidth));
+  m_FindReplace->adjustSize();
+
+  QPoint topLeft = target->mapTo(this, QPoint(target->width() - m_FindReplace->width() - margin,
+                                               margin));
+  topLeft.setX(qMax(margin, qMin(topLeft.x(), width() - m_FindReplace->width() - margin)));
+  topLeft.setY(qMax(margin, qMin(topLeft.y(), height() - m_FindReplace->height() - margin)));
+  m_FindReplace->move(topLeft);
+  m_FindReplace->raise();
+}
+
+void ShaderViewer::closeFindOverlay()
+{
+  if(m_FindTimer)
+    m_FindTimer->stop();
+
+  QPointer<ScintillaEdit> editor = m_FindEditor;
+  m_FindReplace->hide();
+  m_FindState = FindState();
+
+  for(ScintillaEdit *scintilla : m_Scintillas)
+  {
+    scintilla->setIndicatorCurrent(INDICATOR_FINDRESULT);
+    scintilla->indicatorClearRange(0, scintilla->length());
+  }
+
+  if(editor && !m_Scintillas.contains(editor))
+  {
+    editor->setIndicatorCurrent(INDICATOR_FINDRESULT);
+    editor->indicatorClearRange(0, editor->length());
+  }
+
+  if(editor)
+    editor->QWidget::setFocus();
 }
 
 void ShaderViewer::PopulateCompileTools()
@@ -6656,6 +7037,12 @@ bool ShaderViewer::ProcessIncludeDirectives(QString &source, const rdcstrpairs &
 
 void ShaderViewer::on_resetEdits_clicked()
 {
+  if(m_ExplanatoryMode)
+  {
+    ShowErrors(m_ExplanatoryReason);
+    return;
+  }
+
   QMessageBox::StandardButton res =
       RDDialog::question(this, tr("Are you sure?"),
                          tr("Are you sure you want to reset all edits and restore the "
@@ -6668,6 +7055,8 @@ void ShaderViewer::on_resetEdits_clicked()
   for(ScintillaEdit *s : m_Scintillas)
   {
     QWidget *w = (QWidget *)s;
+    if(w->property("shaderNavigationOnly").toBool())
+      continue;
     s->selectAll();
     s->replaceSel(w->property("origText").toString().toUtf8().data());
   }
@@ -6682,6 +7071,12 @@ void ShaderViewer::on_resetEdits_clicked()
 
 void ShaderViewer::on_unrefresh_clicked()
 {
+  if(m_ExplanatoryMode)
+  {
+    ShowErrors(m_ExplanatoryReason);
+    return;
+  }
+
   m_RevertCallback(&m_Ctx, this, m_EditingShader);
 
   m_Modified = true;
@@ -6692,9 +7087,18 @@ void ShaderViewer::on_unrefresh_clicked()
 
 void ShaderViewer::on_refresh_clicked()
 {
+  m_Ctx.CancelReplayBackgroundWork();
+  if(m_ExplanatoryMode)
+  {
+    // The Refresh/F5 shortcut remains registered for this window. Fail closed here as well as in
+    // the disabled toolbar so a shortcut can never compile or replace an explanatory artifact.
+    ShowErrors(m_ExplanatoryReason);
+    return;
+  }
+
   if(m_Trace)
   {
-    m_Ctx.GetPipelineViewer()->SaveShaderFile(m_ShaderDetails);
+    m_Ctx.GetPipelineViewer()->SaveShaderFile(m_ShaderDetails.get());
     return;
   }
 
@@ -6713,6 +7117,8 @@ void ShaderViewer::on_refresh_clicked()
     for(ScintillaEdit *s : m_Scintillas)
     {
       QWidget *w = (QWidget *)s;
+      if(w->property("shaderNavigationOnly").toBool())
+        continue;
       files.push_back(
           {w->property("filename").toString(), QString::fromUtf8(s->getText(s->textLength() + 1))});
     }
@@ -6870,6 +7276,9 @@ void ShaderViewer::on_resources_sortByResource_clicked()
 
 ScintillaEdit *ShaderViewer::currentScintilla()
 {
+  if(m_FindReplace && m_FindReplace->isVisible() && m_FindEditor)
+    return m_FindEditor;
+
   ScintillaEdit *cur = qobject_cast<ScintillaEdit *>(QApplication::focusWidget());
 
   if(cur == NULL)
@@ -6889,21 +7298,616 @@ ScintillaEdit *ShaderViewer::currentScintilla()
 
 ScintillaEdit *ShaderViewer::nextScintilla(ScintillaEdit *cur)
 {
-  for(int i = 0; i < m_Scintillas.count(); i++)
-  {
-    if(m_Scintillas[i] == cur)
-    {
-      if(i + 1 < m_Scintillas.count())
-        return m_Scintillas[i + 1];
+  QList<ScintillaEdit *> editors = m_Scintillas;
+  editors.removeAll(m_DisassemblyView);
+  if(editors.isEmpty())
+    editors = m_Scintillas;
 
-      return m_Scintillas[0];
+  for(int i = 0; i < editors.count(); i++)
+  {
+    if(editors[i] == cur)
+    {
+      if(i + 1 < editors.count())
+        return editors[i + 1];
+
+      return editors[0];
     }
   }
 
-  if(!m_Scintillas.isEmpty())
-    return m_Scintillas[0];
+  if(!editors.isEmpty())
+    return editors[0];
 
   return NULL;
+}
+
+void ShaderViewer::refreshFindHighlights(bool selectMatch)
+{
+  ScintillaEdit *cur = currentScintilla();
+  if(!cur)
+  {
+    m_FindReplace->setResultCount(0, 0);
+    return;
+  }
+
+  sptr_t flags = 0;
+  if(m_FindReplace->matchCase())
+    flags |= SCFIND_MATCHCASE;
+  if(m_FindReplace->matchWord())
+    flags |= SCFIND_WHOLEWORD;
+  if(m_FindReplace->regexp())
+    flags |= SCFIND_REGEXP | SCFIND_POSIX;
+
+  // Always clear the old scope first. Otherwise switching from All Files to File (or changing the
+  // active file) leaves stale highlights behind in editors which are no longer searched.
+  QList<ScintillaEdit *> highlightedEditors = m_Scintillas;
+  if(!highlightedEditors.contains(cur))
+    highlightedEditors.push_back(cur);
+  for(ScintillaEdit *editor : highlightedEditors)
+  {
+    editor->setIndicatorCurrent(INDICATOR_FINDRESULT);
+    editor->indicatorClearRange(0, editor->length());
+  }
+
+  QList<ScintillaEdit *> editors = m_Scintillas;
+  editors.removeAll(m_DisassemblyView);
+  if(m_FindReplace->context() == FindReplace::File)
+    editors = {cur};
+
+  const QByteArray needle = m_FindReplace->findText().toUtf8();
+  const sptr_t cursor = cur->selectionStart() == cur->selectionEnd() ? cur->currentPos()
+                                                                       : cur->selectionStart();
+  int total = 0;
+  int current = 0;
+  int firstIndex = 0;
+  int candidateIndex = 0;
+  sptr_t firstPosition = -1;
+  sptr_t candidatePosition = -1;
+  ScintillaEdit *firstEditor = NULL;
+  ScintillaEdit *candidateEditor = NULL;
+  bool invalidExpression = false;
+
+  for(ScintillaEdit *editor : editors)
+  {
+    if(needle.isEmpty())
+      continue;
+
+    sptr_t start = 0;
+    const sptr_t end = editor->length();
+    editor->setStatus(SC_STATUS_OK);
+    while(start <= end)
+    {
+      QPair<int, int> result = editor->findText(flags, needle.constData(), start, end);
+      if(editor->status() == SC_STATUS_WARN_REGEX)
+      {
+        invalidExpression = true;
+        break;
+      }
+      if(result.first < 0)
+        break;
+
+      total++;
+      editor->indicatorFillRange(result.first, result.second - result.first);
+
+      if(!firstEditor)
+      {
+        firstEditor = editor;
+        firstPosition = result.first;
+        firstIndex = total;
+      }
+
+      if(editor == cur)
+      {
+        if(result.first == cur->selectionStart())
+          current = total;
+
+        if(!candidateEditor && result.first >= cursor)
+        {
+          candidateEditor = editor;
+          candidatePosition = result.first;
+          candidateIndex = total;
+        }
+      }
+
+      // Regular expressions are allowed to produce an empty match. Advance by a full Unicode
+      // character so incremental search cannot spin or land in the middle of UTF-8 text.
+      start = result.second > result.first ? result.second : editor->positionAfter(result.first);
+      if(start <= result.first)
+        break;
+    }
+  }
+
+  if(selectMatch && total > 0)
+  {
+    if(!candidateEditor)
+    {
+      candidateEditor = firstEditor;
+      candidatePosition = firstPosition;
+      candidateIndex = firstIndex;
+    }
+
+    if(candidateEditor != cur)
+      ToolWindowManager::raiseToolWindow(candidateEditor);
+
+    QPair<int, int> result = candidateEditor->findText(flags, needle.constData(), candidatePosition,
+                                                        candidateEditor->length());
+    if(result.first >= 0)
+    {
+      m_FindEditor = candidateEditor;
+      candidateEditor->setSelection(result.first, result.second);
+      EnsureLineScrolled(candidateEditor, candidateEditor->lineFromPosition(result.first));
+      current = candidateIndex;
+
+      const QString findHash =
+          QFormatStr("%1%2%3")
+              .arg(m_FindReplace->findText())
+              .arg(flags)
+              .arg((int)m_FindReplace->context());
+      m_FindState.hash = findHash;
+      m_FindState.start = 0;
+      m_FindState.end = candidateEditor->length();
+      m_FindState.offset = result.second;
+      m_FindState.prevResult = result;
+      m_FindState.editor = candidateEditor;
+    }
+  }
+
+  m_FindReplace->setResultCount(current, total);
+  m_FindReplace->setSearchError(invalidExpression ? tr("Invalid expression") : QString());
+  updateFindOverlayGeometry();
+}
+
+void ShaderViewer::performIncrementalFind()
+{
+  m_FindState = FindState();
+  // Typing a new query starts a conventional forward incremental search. Shift+Enter can switch
+  // the subsequent navigation direction to previous.
+  m_FindReplace->setDirection(FindReplace::Down);
+  refreshFindHighlights(true);
+}
+
+void ShaderViewer::find(bool down)
+{
+  ScintillaEdit *cur = currentScintilla();
+
+  if(!cur)
+    return;
+
+  QString find = m_FindReplace->findText();
+  QByteArray findUtf8 = find.toUtf8();
+  if(findUtf8.isEmpty())
+    return;
+
+  sptr_t flags = 0;
+
+  if(m_FindReplace->matchCase())
+    flags |= SCFIND_MATCHCASE;
+  if(m_FindReplace->matchWord())
+    flags |= SCFIND_WHOLEWORD;
+  if(m_FindReplace->regexp())
+    flags |= SCFIND_REGEXP | SCFIND_POSIX;
+
+  FindReplace::SearchContext context = m_FindReplace->context();
+
+  QString findHash = QFormatStr("%1%2%3").arg(find).arg(flags).arg((int)context);
+
+  sptr_t origin = down ? cur->selectionEnd() : cur->selectionStart();
+  bool exhaustedZeroWidthMatch = false;
+
+  // A zero-width regular expression leaves the selection/caret at the same byte position. Move by
+  // one complete UTF-8 character before searching again so F3 cannot keep returning the same match.
+  if(m_FindState.hash == findHash && m_FindState.editor == cur &&
+     m_FindState.prevResult.first == m_FindState.prevResult.second &&
+     m_FindState.prevResult.first == origin)
+  {
+    const sptr_t advanced = down ? cur->positionAfter(origin) : cur->positionBefore(origin);
+    exhaustedZeroWidthMatch = advanced == origin;
+    origin = advanced;
+  }
+
+  QPair<int, int> result =
+      exhaustedZeroWidthMatch
+          ? qMakePair(-1, -1)
+          : cur->findText(flags, findUtf8.constData(), origin, down ? cur->length() : 0);
+
+  ScintillaEdit *originEditor = cur;
+  if(result.first < 0 && context == FindReplace::AllFiles)
+  {
+    QList<ScintillaEdit *> editors = m_Scintillas;
+    editors.removeAll(m_DisassemblyView);
+    int editorIndex = editors.indexOf(cur);
+
+    for(int step = 1; editorIndex >= 0 && step < editors.count(); ++step)
+    {
+      int candidateIndex = down ? (editorIndex + step) % editors.count()
+                                : (editorIndex - step + editors.count()) % editors.count();
+      ScintillaEdit *candidate = editors[candidateIndex];
+      result = candidate->findText(flags, findUtf8.constData(), down ? 0 : candidate->length(),
+                                   down ? candidate->length() : 0);
+      if(result.first >= 0)
+      {
+        cur = candidate;
+        break;
+      }
+    }
+  }
+
+  // Wrap within the starting file after every other source file has been checked.
+  if(result.first < 0)
+  {
+    cur = originEditor;
+    result = cur->findText(flags, findUtf8.constData(), down ? 0 : cur->length(), origin);
+  }
+
+  m_FindState.hash = findHash;
+  m_FindState.start = 0;
+  m_FindState.end = cur->length();
+  m_FindState.prevResult = result;
+  m_FindState.editor = cur;
+
+  if(result.first < 0)
+    return;
+
+  if(cur != originEditor)
+  {
+    m_FindEditor = cur;
+    ToolWindowManager::raiseToolWindow(cur);
+  }
+
+  cur->setSelection(result.first, result.second);
+
+  EnsureLineScrolled(cur, cur->lineFromPosition(result.first));
+
+  if(down)
+    m_FindState.offset = result.second - m_FindState.start;
+  else
+    m_FindState.offset = result.first - m_FindState.start;
+}
+
+void ShaderViewer::performFind()
+{
+  find(m_FindReplace->direction() == FindReplace::Down);
+  refreshFindHighlights(false);
+}
+
+void ShaderViewer::performFindAll()
+{
+  ScintillaEdit *cur = currentScintilla();
+
+  if(!cur)
+    return;
+
+  QString find = m_FindReplace->findText();
+
+  sptr_t flags = 0;
+
+  QString results = tr("Find all \"%1\"").arg(find);
+
+  if(m_FindReplace->matchCase())
+  {
+    flags |= SCFIND_MATCHCASE;
+    results += tr(", Match case");
+  }
+
+  if(m_FindReplace->matchWord())
+  {
+    flags |= SCFIND_WHOLEWORD;
+    results += tr(", Match whole word");
+  }
+
+  if(m_FindReplace->regexp())
+  {
+    flags |= SCFIND_REGEXP | SCFIND_POSIX;
+    results += tr(", with Regular Expressions");
+  }
+
+  FindReplace::SearchContext context = m_FindReplace->context();
+
+  if(context == FindReplace::File)
+    results += tr(", in current file\n");
+  else
+    results += tr(", in all files\n");
+
+  // trash the find state for any incremental finds
+  m_FindState = FindState();
+
+  QList<ScintillaEdit *> scintillas = m_Scintillas;
+  scintillas.removeAll(m_DisassemblyView);
+
+  if(context == FindReplace::File)
+    scintillas = {cur};
+
+  QList<QPair<int, int>> resultList;
+
+  m_FindAllResults.clear();
+
+  QByteArray findUtf8 = find.toUtf8();
+
+  if(findUtf8.isEmpty())
+    return;
+
+  for(ScintillaEdit *s : scintillas)
+  {
+    sptr_t start = 0;
+    sptr_t end = s->length();
+    s->setStatus(SC_STATUS_OK);
+
+    s->setIndicatorCurrent(INDICATOR_FINDRESULT);
+    s->indicatorClearRange(start, end);
+
+    QPair<int, int> result;
+
+    do
+    {
+      result = s->findText(flags, findUtf8.data(), start, end);
+
+      if(s->status() == SC_STATUS_WARN_REGEX)
+      {
+        m_FindReplace->setSearchError(tr("Invalid expression"));
+        return;
+      }
+
+      if(result.first >= 0)
+      {
+        int line = s->lineFromPosition(result.first);
+        sptr_t lineStart = s->positionFromLine(line);
+        sptr_t lineEnd = s->lineEndPosition(line);
+
+        s->indicatorFillRange(result.first, result.second - result.first);
+
+        QString lineText = QString::fromUtf8(s->textRange(lineStart, lineEnd));
+
+        results += QFormatStr("  %1(%2): ").arg(s->windowTitle()).arg(line + 1, 4);
+        // Scintilla positions are UTF-8 byte offsets, while QString::length() counts UTF-16 code
+        // units. Measure the accumulated output in UTF-8 so non-ASCII source highlights align.
+        int startPos = results.toUtf8().size();
+
+        results += lineText;
+        results += lit("\n");
+
+        resultList.push_back(
+            qMakePair(result.first - lineStart + startPos, result.second - lineStart + startPos));
+
+        m_FindAllResults.push_back({s, result.first});
+      }
+
+      if(result.first >= 0)
+      {
+        start = result.second > result.first ? result.second : s->positionAfter(result.first);
+        if(start <= result.first)
+          break;
+      }
+
+    } while(result.first >= 0);
+  }
+
+  m_FindReplace->setSearchError(QString());
+
+  results += tr("Matching lines: %1").arg(resultList.count());
+
+  m_FindResults->setReadOnly(false);
+  m_FindResults->setText(results.toUtf8().data());
+
+  m_FindResults->setIndicatorCurrent(INDICATOR_FINDALLHIGHLIGHT);
+  m_FindResults->indicatorClearRange(0, m_FindResults->length());
+
+  m_FindResults->setIndicatorCurrent(INDICATOR_FINDRESULT);
+
+  for(QPair<int, int> r : resultList)
+    m_FindResults->indicatorFillRange(r.first, r.second - r.first);
+
+  m_FindResults->setReadOnly(true);
+
+  if(m_FindResults->isVisible())
+  {
+    ToolWindowManager::raiseToolWindow(m_FindResults);
+  }
+  else
+  {
+    ui->docking->moveToolWindow(m_FindResults,
+                                ToolWindowManager::AreaReference(ToolWindowManager::BottomOf,
+                                                                 ui->docking->areaOf(cur), 0.2f));
+    ui->docking->setToolWindowProperties(
+        m_FindResults, ToolWindowManager::HideOnClose | ToolWindowManager::DisallowFloatWindow);
+  }
+}
+
+void ShaderViewer::resultsDoubleClick(int position, int line)
+{
+  if(line >= 1 && line - 1 < m_FindAllResults.count())
+  {
+    m_FindResults->setIndicatorCurrent(INDICATOR_FINDALLHIGHLIGHT);
+    m_FindResults->indicatorClearRange(0, m_FindResults->length());
+
+    sptr_t start = m_FindResults->positionFromLine(line);
+    sptr_t length = m_FindResults->lineLength(line);
+    m_FindResults->indicatorFillRange(start, length);
+
+    m_FindResults->setSelection(position, position);
+
+    ScintillaEdit *s = m_FindAllResults[line - 1].first;
+    int resultPos = m_FindAllResults[line - 1].second;
+    ToolWindowManager::raiseToolWindow(s);
+    s->activateWindow();
+    s->QWidget::setFocus();
+    s->clearSelections();
+    s->setSelection(resultPos, resultPos);
+    s->scrollCaret();
+  }
+}
+
+void ShaderViewer::performReplace()
+{
+  ScintillaEdit *cur = currentScintilla();
+
+  if(!cur || cur->readOnly())
+    return;
+
+  QString find = m_FindReplace->findText();
+
+  if(find.isEmpty())
+    return;
+
+  sptr_t flags = 0;
+
+  if(m_FindReplace->matchCase())
+    flags |= SCFIND_MATCHCASE;
+  if(m_FindReplace->matchWord())
+    flags |= SCFIND_WHOLEWORD;
+  if(m_FindReplace->regexp())
+    flags |= SCFIND_REGEXP | SCFIND_POSIX;
+
+  FindReplace::SearchContext context = m_FindReplace->context();
+
+  bool down = m_FindReplace->direction() == FindReplace::Down;
+  QString findHash = QFormatStr("%1%2%3").arg(find).arg(flags).arg((int)context);
+
+  // if we didn't have a valid previous find, just do a find and bail
+  if(findHash != m_FindState.hash || m_FindState.editor != cur ||
+     cur->selectionStart() != m_FindState.prevResult.first ||
+     cur->selectionEnd() != m_FindState.prevResult.second)
+  {
+    performFind();
+    return;
+  }
+
+  if(m_FindState.prevResult.first == -1)
+    return;
+
+  cur->setTargetRange(m_FindState.prevResult.first, m_FindState.prevResult.second);
+
+  FindState save = m_FindState;
+
+  QString replaceText = m_FindReplace->replaceText();
+  QByteArray replaceUtf8 = replaceText.toUtf8();
+  const sptr_t originalLength = m_FindState.prevResult.second - m_FindState.prevResult.first;
+  sptr_t replacementLength = 0;
+
+  // otherwise we have a valid previous find. Do the replace now
+  // note this will invalidate the find state (as most user operations would), so we save/restore
+  // the state
+  if(m_FindReplace->regexp())
+    replacementLength = cur->replaceTargetRE(-1, replaceUtf8.constData());
+  else
+    replacementLength = cur->replaceTarget(-1, replaceUtf8.constData());
+
+  // Continue outside the replacement itself. This is important when replacement text also matches
+  // the query, and advancing a full character additionally prevents a zero-width insertion from
+  // matching the same source boundary forever.
+  sptr_t nextPosition = down ? m_FindState.prevResult.first + replacementLength
+                             : m_FindState.prevResult.first;
+  if(originalLength == 0)
+    nextPosition = down ? cur->positionAfter(nextPosition) : cur->positionBefore(nextPosition);
+  cur->setSelection(nextPosition, nextPosition);
+
+  m_FindState = save;
+
+  // adjust the offset if we replaced text and it went up or down in size
+  m_FindState.offset += replacementLength - originalLength;
+  m_FindState.end += replacementLength - originalLength;
+
+  // move to the next result
+  performFind();
+}
+
+void ShaderViewer::performReplaceAll()
+{
+  ScintillaEdit *cur = currentScintilla();
+
+  if(!cur)
+    return;
+
+  QString find = m_FindReplace->findText();
+  QString replace = m_FindReplace->replaceText();
+
+  if(find.isEmpty())
+    return;
+
+  sptr_t flags = 0;
+
+  if(m_FindReplace->matchCase())
+    flags |= SCFIND_MATCHCASE;
+  if(m_FindReplace->matchWord())
+    flags |= SCFIND_WHOLEWORD;
+  if(m_FindReplace->regexp())
+    flags |= SCFIND_REGEXP | SCFIND_POSIX;
+
+  FindReplace::SearchContext context = m_FindReplace->context();
+
+  (void)context;
+
+  // trash the find state for any incremental finds
+  m_FindState = FindState();
+
+  QList<ScintillaEdit *> scintillas = m_Scintillas;
+  scintillas.removeAll(m_DisassemblyView);
+
+  if(context == FindReplace::File)
+    scintillas = {cur};
+
+  int numReplacements = 0;
+  int modifiedFiles = 0;
+
+  for(ScintillaEdit *s : scintillas)
+  {
+    if(s->readOnly())
+      continue;
+
+    const int replacementsBeforeFile = numReplacements;
+
+    sptr_t start = 0;
+    sptr_t end = s->length();
+    s->setStatus(SC_STATUS_OK);
+
+    QPair<int, int> result;
+
+    QByteArray findUtf8 = find.toUtf8();
+    QByteArray replaceUtf8 = replace.toUtf8();
+
+    do
+    {
+      result = s->findText(flags, findUtf8.data(), start, end);
+
+      if(s->status() == SC_STATUS_WARN_REGEX)
+      {
+        m_FindReplace->setSearchError(tr("Invalid expression"));
+        return;
+      }
+
+      if(result.first >= 0)
+      {
+        s->setTargetRange(result.first, result.second);
+
+        const sptr_t originalLength = result.second - result.first;
+        sptr_t replacementLength = 0;
+        if(m_FindReplace->regexp())
+          replacementLength = s->replaceTargetRE(-1, replaceUtf8.data());
+        else
+          replacementLength = s->replaceTarget(-1, replaceUtf8.data());
+
+        numReplacements++;
+
+        end += replacementLength - originalLength;
+        start = result.first + replacementLength;
+        if(originalLength == 0)
+        {
+          const sptr_t advanced = s->positionAfter(start);
+          if(advanced <= start)
+            break;
+          start = advanced;
+        }
+      }
+
+    } while(result.first >= 0);
+
+    if(numReplacements != replacementsBeforeFile)
+      modifiedFiles++;
+  }
+
+  m_FindReplace->setSearchError(QString());
+
+  RDDialog::information(
+      this, tr("Replace all"),
+      tr("%1 replacements made in %2 files").arg(numReplacements).arg(modifiedFiles));
 }
 
 void ShaderViewer::ToggleBookmark()

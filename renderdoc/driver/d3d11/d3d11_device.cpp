@@ -25,10 +25,12 @@
 
 #include "d3d11_device.h"
 #include "core/core.h"
+#include "core/api_monitor.h"
 #include "core/settings.h"
 #include "driver/dxgi/dxgi_wrapped.h"
 #include "jpeg-compressor/jpge.h"
 #include "maths/formatpacking.h"
+#include "replay/replay_timing.h"
 #include "serialise/rdcfile.h"
 #include "strings/string_utils.h"
 #include "d3d11_context.h"
@@ -1572,9 +1574,10 @@ RDResult WrappedID3D11Device::ReadLogInitialisation(RDCFile *rdc, bool storeStru
   return ResultCode::Succeeded;
 }
 
-void WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
+bool WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
                                     ReplayLogType replayType)
 {
+  ++m_ReplayExecutionSerial;
   bool partial = true;
 
   if(startEventID == 0 && (replayType == eReplay_WithoutDraw || replayType == eReplay_Full))
@@ -1583,10 +1586,13 @@ void WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
     partial = false;
   }
 
+  ScopedReplayTiming replayTiming("D3D11", startEventID, endEventID, replayType, partial);
+
   if(!partial)
   {
     RENDERDOC_PROFILEREGION("ApplyInitialContents");
     D3D11MarkerRegion apply("!!!!RenderDoc Internal: ApplyInitialContents");
+    ScopedReplayTimingSection timing(ReplayTimingSection::ApplyInitial);
     GetResourceManager()->ApplyInitialContents();
   }
 
@@ -1599,15 +1605,19 @@ void WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
 
   RDResult result = ResultCode::Succeeded;
 
-  if(replayType == eReplay_Full)
-    result = m_pImmediateContext->ReplayLog(m_State, startEventID, endEventID, partial);
-  else if(replayType == eReplay_WithoutDraw)
-    result =
-        m_pImmediateContext->ReplayLog(m_State, startEventID, RDCMAX(1U, endEventID) - 1, partial);
-  else if(replayType == eReplay_OnlyDraw)
-    result = m_pImmediateContext->ReplayLog(m_State, endEventID, endEventID, partial);
-  else
-    RDCFATAL("Unexpected replay type");
+  {
+    ScopedReplayTimingSection timing(ReplayTimingSection::ContextReplay);
+
+    if(replayType == eReplay_Full)
+      result = m_pImmediateContext->ReplayLog(m_State, startEventID, endEventID, partial);
+    else if(replayType == eReplay_WithoutDraw)
+      result =
+          m_pImmediateContext->ReplayLog(m_State, startEventID, RDCMAX(1U, endEventID) - 1, partial);
+    else if(replayType == eReplay_OnlyDraw)
+      result = m_pImmediateContext->ReplayLog(m_State, endEventID, endEventID, partial);
+    else
+      RDCFATAL("Unexpected replay type");
+  }
 
   RDCASSERTEQUAL(result.code, ResultCode::Succeeded);
 
@@ -1620,6 +1630,7 @@ void WrappedID3D11Device::ReplayLog(uint32_t startEventID, uint32_t endEventID,
   if(m_pDevice->GetDeviceRemovedReason() != S_OK)
     SET_ERROR_RESULT(m_FatalError, ResultCode::DeviceLost, "Device lost during replay: %s",
                      ToStr(m_pDevice->GetDeviceRemovedReason()).c_str());
+  return result == ResultCode::Succeeded && !HasFatalError();
 }
 
 void WrappedID3D11Device::NewSwapchainBuffer(IUnknown *backbuffer)
@@ -2143,6 +2154,7 @@ bool WrappedID3D11Device::EndFrameCapture(DeviceOwnedWindow devWnd)
       }
     }
 
+    const uint32_t maxSize = 2048;
     RenderDoc::FramePixels fp;
 
     if(swapper != NULL)
@@ -2223,8 +2235,9 @@ bool WrappedID3D11Device::EndFrameCapture(DeviceOwnedWindow devWnd)
           }
           else
           {
-            fp.pixels.resize(mapped.RowPitch * desc.Height);
-            memcpy(fp.pixels.data(), mapped.pData, fp.pixels.size());
+            fp.len = (uint32_t)mapped.RowPitch * desc.Height;
+            fp.data = new uint8_t[fp.len];
+            memcpy(fp.data, mapped.pData, fp.len);
 
             m_pImmediateContext->GetReal()->Unmap(stagingTex, 0);
 
@@ -2234,6 +2247,7 @@ bool WrappedID3D11Device::EndFrameCapture(DeviceOwnedWindow devWnd)
             fp.stride = fmt.compByteWidth * fmt.compCount;
             fp.bpc = fmt.compByteWidth;
             fp.bgra = fmt.BGRAOrder();
+            fp.max_width = maxSize;
             fp.pitch_requirement = 8;
             switch(fmt.type)
             {
@@ -2725,6 +2739,10 @@ HRESULT WrappedID3D11Device::Present(IDXGISwapper *swapper, UINT SyncInterval, U
   m_pImmediateContext->EndFrame();
 
   m_FrameCounter++;    // first present becomes frame #1, this function is at the end of the frame
+
+#if RENDERDOC_ENABLE_API_MONITOR
+  ApiMonitor::Inst().SetFrameNumber(m_FrameCounter);
+#endif
 
   m_pImmediateContext->BeginFrame();
 

@@ -647,13 +647,6 @@ void VulkanDebugManager::PatchLineStripIndexBuffer(const ActionDescription *acti
   ::PatchLineStripIndexBuffer(action, MakePrimitiveTopology(rs.primitiveTopology, 3), idx8, idx16,
                               idx32, patchedIndices);
 
-  // don't bother to create a 0 length index buffer which the caller won't use
-  if(patchedIndices.empty())
-  {
-    indexCount = 0;
-    return;
-  }
-
   indexBuffer.Create(m_pDriver, m_Device, patchedIndices.size() * sizeof(uint32_t), 1,
                      GPUBuffer::eGPUBufferIBuffer);
   indexBuffer.Name("PatchedStripIB");
@@ -1419,7 +1412,21 @@ ResourceId VulkanReplay::RenderOverlay(ResourceId texid, FloatVector clearCol, D
 
       if(patchedIndexCount == 0)
       {
-        m_pDriver->ReplayLog(0, eventId, eReplay_OnlyDraw);
+        const rdcarray<uint32_t> &multiActionEvents = m_OverlayMultiActionEvents;
+
+        if(!multiActionEvents.empty())
+        {
+          VulkanRenderState overlayState = state;
+          for(uint32_t childEID : multiActionEvents)
+          {
+            state = overlayState;
+            m_pDriver->ReplayLog(0, childEID, eReplay_OnlyDraw);
+          }
+        }
+        else
+        {
+          m_pDriver->ReplayLog(0, eventId, eReplay_OnlyDraw);
+        }
       }
       else
       {

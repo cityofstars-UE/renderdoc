@@ -82,6 +82,8 @@ HRESULT WrappedID3D12Device::CreateSampler2(bool tryCall, const D3D12_SAMPLER_DE
   }
 
   GetWrapped(DestDescriptor)->Init(pDesc);
+  GetWrapped(DestDescriptor)->GetHeap()->MarkReplayDirtyRange(
+      GetWrapped(DestDescriptor)->GetHeapIndex(), 1);
 
   return hr;
 }

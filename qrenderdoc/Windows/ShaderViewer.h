@@ -25,9 +25,11 @@
 #pragma once
 
 #include <QFrame>
+#include <QPointer>
 #include <QSemaphore>
 #include <QSet>
 #include <QStyledItemDelegate>
+#include <memory>
 #include "Code/Interface/QRDInterface.h"
 
 namespace Ui
@@ -39,12 +41,15 @@ class RDTreeWidgetItem;
 struct ShaderDebugTrace;
 struct ShaderReflection;
 class ScintillaEdit;
+class CodeEditorService;
 class FindReplace;
 class QTableWidgetItem;
 class QKeyEvent;
 class QMouseEvent;
 class QComboBox;
+class QTimer;
 class QTextEdit;
+class QToolButton;
 
 // from Scintilla
 typedef intptr_t sptr_t;
@@ -170,6 +175,7 @@ public:
   virtual void RunForward() override;
 
   virtual void ShowErrors(const rdcstr &errors) override;
+  virtual void SetExplanatoryMode(const rdcstr &reason) override;
 
   virtual void AddWatch(const rdcstr &variable) override;
 
@@ -198,12 +204,20 @@ private slots:
   void on_watch_itemChanged(RDTreeWidgetItem *item, int column);
 
   // manual slots
+  void readonly_keyPressed(QKeyEvent *event);
+  void editable_keyPressed(QKeyEvent *event);
   void debug_contextMenu(const QPoint &pos);
   void variables_contextMenu(const QPoint &pos);
   void accessedResources_contextMenu(const QPoint &pos);
   void disassembly_buttonReleased(QMouseEvent *event);
   void disassemble_typeChanged(int index);
   void watch_keyPress(QKeyEvent *event);
+  void performFind();
+  void performIncrementalFind();
+  void performFindAll();
+  void resultsDoubleClick(int position, int line);
+  void performReplace();
+  void performReplaceAll();
 
   void snippet_constants();
   void snippet_samplers();
@@ -258,6 +272,30 @@ private:
   bool HasBookmarks();
 
   void SetFindTextFromCurrentWord();
+  void updateFindOverlayGeometry();
+  void closeFindOverlay();
+  void refreshFindHighlights(bool selectMatch);
+
+  struct TextAttachmentSelection
+  {
+    QString title;
+    QString text;
+    QString source;
+    // Compact replaylab-attachment-context/v1 JSON produced by this first-party viewer. It carries
+    // stable capture/shader identifiers separately from the selected code, which remains untrusted
+    // reference material.
+    QString contextJSON;
+    sptr_t start = -1;
+    sptr_t end = -1;
+
+    bool isValid() const { return !text.isEmpty(); }
+  };
+
+  void registerTextAttachmentEditor(ScintillaEdit *editor);
+  TextAttachmentSelection captureTextAttachmentSelection(ScintillaEdit *editor) const;
+  void updateTextAttachmentSelection(ScintillaEdit *editor);
+  void updateTextAttachmentButtonGeometry();
+  void addTextAttachmentToChat(const TextAttachmentSelection &selection);
 
   QString m_TooltipVarPath;
   int m_TooltipVarIndex = -1;
@@ -266,8 +304,12 @@ private:
 
   Ui::ShaderViewer *ui;
   ICaptureContext &m_Ctx;
-  const ShaderReflection *m_ShaderDetails = NULL;
+  // A pipeline publication may be replaced on navigation or replay refresh. A shader window
+  // outlives that publication; queued disassembly work shares this immutable owned snapshot.
+  std::shared_ptr<const ShaderReflection> m_ShaderDetails;
   bool m_CustomShader = false;
+  bool m_ExplanatoryMode = false;
+  rdcstr m_ExplanatoryReason;
   ResourceId m_EditingShader;
   ShaderCompileFlags m_Flags;
   QList<ShaderEncoding> m_Encodings;
@@ -282,6 +324,11 @@ private:
   ScintillaEdit *m_Errors = NULL;
   ScintillaEdit *m_FindResults = NULL;
   QList<ScintillaEdit *> m_Scintillas;
+  CodeEditorService *m_CodeEditorService = NULL;
+  QToolButton *m_AddToChatButton = NULL;
+  QPointer<ScintillaEdit> m_TextAttachmentEditor;
+  TextAttachmentSelection m_TextAttachmentSelection;
+  bool m_TextAttachmentSelecting = false;
 
   // a map, from a source location to a list of instruction blocks with that location.
   // not every instruction with the instruction will be mapped to, only the first in each contiguous
@@ -295,6 +342,27 @@ private:
   QList<ScintillaEdit *> m_FileScintillas;
 
   FindReplace *m_FindReplace = NULL;
+  QPointer<ScintillaEdit> m_FindEditor;
+  QTimer *m_FindTimer = NULL;
+
+  struct FindState
+  {
+    // hash identifies when the search has changed
+    QString hash;
+
+    // the range identified when the search first occurred (for incremental find/replace)
+    sptr_t start = 0;
+    sptr_t end = 0;
+
+    // the current offset where to search from next time, relative to above range
+    sptr_t offset = 0;
+
+    // the last result
+    QPair<int, int> prevResult;
+
+    // the editor containing the last result. Positions are only meaningful in this document.
+    QPointer<ScintillaEdit> editor;
+  } m_FindState;
 
   SaveCallback m_SaveCallback;
   RevertCallback m_RevertCallback;
@@ -326,12 +394,12 @@ private:
 
   rdcarray<UsedDescriptor> m_ReadOnlyResources;
   rdcarray<UsedDescriptor> m_ReadWriteResources;
-  rdcarray<UsedDescriptor> m_Samplers;
-  rdcarray<UsedDescriptor> m_Constants;
   QSet<QPair<int, uint32_t>> m_Breakpoints;
   bool m_TempBreakpoint = false;
 
   std::map<ShaderDirectAccess, rdcstr> m_LogicalBindNames;
+
+  QList<QPair<ScintillaEdit *, int>> m_FindAllResults;
 
   static const int BOOKMARK_MAX_MENU_ENTRY_LENGTH = 40;    // max length of bookmark names in menu
   static const int BOOKMARK_MAX_MENU_ENTRY_COUNT = 30;     // max number of bookmarks listed in menu
@@ -347,7 +415,9 @@ private:
   static const int CURRENT_INDICATOR = 20;
   static const int FINISHED_INDICATOR = 21;
 
+  static const int INDICATOR_FINDRESULT = 0;
   static const int INDICATOR_REGHIGHLIGHT = 1;
+  static const int INDICATOR_FINDALLHIGHLIGHT = 2;
 
   QString targetName(const ShaderProcessingTool &disasm);
 
@@ -399,6 +469,7 @@ private:
 
   const ShaderVariable *GetDebugVariable(const DebugVariableReference &r);
 
+  void find(bool down);
   void updateEditState();
 
   enum StepMode

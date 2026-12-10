@@ -48,13 +48,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_WriteBufferImmediate(
 
     m_Cmd->m_LastCmdListID = GetResID(pCommandList);
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
-
-      Unwrap2(list)->WriteBufferImmediate(Count, pParams, pModes);
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap2(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->WriteBufferImmediate(Count, pParams, pModes);
+      }
+    }
+    else
+    {
+      Unwrap2(pCommandList)->WriteBufferImmediate(Count, pParams, pModes);
+      for(UINT i = 0; i < Count; i++)
+      {
+        const ResourceId resource = WrappedID3D12Resource::GetResIDFromAddr(pParams[i].Dest);
+        if(resource != ResourceId())
+          m_Cmd->m_LoadingEventNode.resourceUsage.push_back(
+              make_rdcpair(resource, ResourceUsage::CopyDst));
+      }
     }
   }
 

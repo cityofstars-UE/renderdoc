@@ -17,7 +17,7 @@ An interface (:class:`~qrenderdoc.CaptureViewer`) is provided which can be inher
     class Viewer(qrd.CaptureViewer):
         def OnCaptureLoaded(self):
             print("A new capture was loaded")
-            
+
         def OnCaptureClosed(self):
             print("The capture was closed")
 

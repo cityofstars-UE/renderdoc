@@ -50,18 +50,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_RSSetDepthBias(SerialiserType &
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap9(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->RSSetDepthBias(DepthBias, DepthBiasClamp, SlopeScaledDepthBias);
 
-      Unwrap9(list)->RSSetDepthBias(DepthBias, DepthBiasClamp, SlopeScaledDepthBias);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap9(pCommandList)->RSSetDepthBias(DepthBias, DepthBiasClamp, SlopeScaledDepthBias);
+
       stateUpdate = true;
     }
 
@@ -116,18 +122,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_IASetIndexBufferStripCutValue(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap9(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->IASetIndexBufferStripCutValue(IBStripCutValue);
 
-      Unwrap9(list)->IASetIndexBufferStripCutValue(IBStripCutValue);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap9(pCommandList)->IASetIndexBufferStripCutValue(IBStripCutValue);
+
       stateUpdate = true;
     }
 

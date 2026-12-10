@@ -35,9 +35,6 @@ RDOC_CONFIG(bool, D3D12_Debug_EnableGPUVA, false,
 
 RDOC_CONFIG(bool, D3D12_Debug_EnableDRED, false, "Enable DRED when enabling D3D12 validation.");
 
-RDOC_CONFIG(bool, D3D12_Debug_ForcePIXMarkers, true,
-            "Use new over-engineered pix markers internally.");
-
 D3D12MarkerRegion::D3D12MarkerRegion(ID3D12GraphicsCommandList *l, const rdcstr &marker)
 {
   list = l;
@@ -65,7 +62,7 @@ D3D12MarkerRegion::~D3D12MarkerRegion()
 UINT MakeMarkerText(bool begin, const rdcstr &marker, bytebuf &storage)
 {
   // DRED needs encoded PIX markers, blerch
-  if(D3D12_Debug_EnableDRED() || D3D12_Debug_ForcePIXMarkers())
+  if(D3D12_Debug_EnableDRED())
   {
     uint64_t header[3] = {
         begin ? (2ULL << 10) : (8ULL << 10),    // begin or set event
@@ -294,24 +291,35 @@ void BarrierSet::Apply(ID3D12GraphicsCommandListX *list)
 
 void BarrierSet::Unapply(ID3D12GraphicsCommandListX *list)
 {
-  D3D12_BARRIER_GROUP group;
-  group.NumBarriers = (UINT)newBarriers.size();
-  group.Type = D3D12_BARRIER_TYPE_TEXTURE;
-  group.pTextureBarriers = newBarriers.data();
-
   // real resource back to itself
   for(size_t i = 0; i < barriers.size(); i++)
     std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+
+  rdcarray<D3D12_TEXTURE_BARRIER> validNewBarriers;
+  validNewBarriers.reserve(newBarriers.size());
   for(size_t i = 0; i < newBarriers.size(); i++)
   {
     std::swap(newBarriers[i].AccessBefore, newBarriers[i].AccessAfter);
     std::swap(newBarriers[i].SyncBefore, newBarriers[i].SyncAfter);
     std::swap(newBarriers[i].LayoutBefore, newBarriers[i].LayoutAfter);
+
+    // D3D12 Enhanced Barriers forbid D3D12_BARRIER_LAYOUT_UNDEFINED as LayoutAfter.
+    // Any subsequent legal application barrier on a subresource whose tracked layout is
+    // UNDEFINED must specify LayoutBefore = UNDEFINED, which is valid from any physical layout.
+    if(newBarriers[i].LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
+      continue;
+
+    validNewBarriers.push_back(newBarriers[i]);
   }
+
+  D3D12_BARRIER_GROUP group;
+  group.NumBarriers = (UINT)validNewBarriers.size();
+  group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+  group.pTextureBarriers = validNewBarriers.data();
 
   if(!barriers.empty())
     list->ResourceBarrier((UINT)barriers.size(), &barriers[0]);
-  if(!newBarriers.empty())
+  if(!validNewBarriers.empty())
     list->Barrier(1, &group);
   // if we had new-to-old barriers we should not ever be unapplying that barrier set as it's
   // one-way.
@@ -1959,7 +1967,8 @@ ID3D12RootSignature *D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC::GetOrCreateRootS
 
 void D3D12_PACKED_PIPELINE_STATE_STREAM_DESC::Unwrap()
 {
-  *m_RootSigToUnwrap = ::Unwrap(*m_RootSigToUnwrap);
+  if(m_RootSigToUnwrap)
+    *m_RootSigToUnwrap = ::Unwrap(*m_RootSigToUnwrap);
 }
 
 D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC::operator=(
@@ -1996,9 +2005,18 @@ D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC
     else
     {
       ID3D12RootSignature *sig = expanded.GetRootSigIfPresent();
-      WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
-
-      m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      if(sig)
+      {
+        WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
+        m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      }
+      else
+      {
+        // No explicit root signature and no blob - the original PSO relied on an embedded
+        // root signature in the shader bytecode. Don't emit a ROOT_SIGNATURE subobject so
+        // D3D12 can auto-extract it from the shader, matching the original behavior.
+        m_RootSigToUnwrap = NULL;
+      }
     }
 
     m_VariableVersionedDataLength = ptr - start;
@@ -2041,9 +2059,18 @@ D3D12_PACKED_PIPELINE_STATE_STREAM_DESC &D3D12_PACKED_PIPELINE_STATE_STREAM_DESC
     else
     {
       ID3D12RootSignature *sig = expanded.GetRootSigIfPresent();
-      WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
-
-      m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      if(sig)
+      {
+        WRITE_VERSIONED_SUBOJBECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, sig);
+        m_RootSigToUnwrap = ((ID3D12RootSignature **)ptr) - 1;
+      }
+      else
+      {
+        // No explicit root signature and no blob - the original PSO relied on an embedded
+        // root signature in the shader bytecode. Don't emit a ROOT_SIGNATURE subobject so
+        // D3D12 can auto-extract it from the shader, matching the original behavior.
+        m_RootSigToUnwrap = NULL;
+      }
     }
 
     // is the line rasterization mode narrow quadrilateral? if so we need version 2.

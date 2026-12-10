@@ -69,18 +69,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_RSSetShadingRate(
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap5(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->RSSetShadingRate(baseShadingRate, combiners);
 
-      Unwrap5(list)->RSSetShadingRate(baseShadingRate, combiners);
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap5(pCommandList)->RSSetShadingRate(baseShadingRate, combiners);
+
       stateUpdate = true;
     }
 
@@ -157,18 +163,24 @@ bool WrappedID3D12GraphicsCommandList::Serialise_RSSetShadingRateImage(Serialise
 
     bool stateUpdate = false;
 
-    if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+    if(IsActiveReplaying(m_State))
     {
-      bool loading = IsLoading(m_State);
-      ID3D12GraphicsCommandListX *list = !loading ? m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID)
-                                                  : (ID3D12GraphicsCommandListX *)pCommandList;
+      if(m_Cmd->InRerecordRange(m_Cmd->m_LastCmdListID))
+      {
+        Unwrap5(m_Cmd->RerecordCmdList(m_Cmd->m_LastCmdListID))
+            ->RSSetShadingRateImage(Unwrap(shadingRateImage));
 
-      Unwrap5(list)->RSSetShadingRateImage(Unwrap(shadingRateImage));
-
-      stateUpdate = true;
+        stateUpdate = true;
+      }
+      else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+      {
+        stateUpdate = true;
+      }
     }
-    else if(!m_Cmd->IsPartialCmdList(m_Cmd->m_LastCmdListID))
+    else
     {
+      Unwrap5(pCommandList)->RSSetShadingRateImage(Unwrap(shadingRateImage));
+
       stateUpdate = true;
     }
 

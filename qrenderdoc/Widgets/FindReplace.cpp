@@ -33,7 +33,16 @@
 #include "toolwindowmanager/ToolWindowManagerArea.h"
 #include "ui_FindReplace.h"
 
+FindReplace::FindReplace(QWidget *parent) : FindReplace(NULL, parent)
+{
+}
+
 FindReplace::FindReplace(QList<ScintillaEdit *> &scintillas, QWidget *parent)
+    : FindReplace(&scintillas, parent)
+{
+}
+
+FindReplace::FindReplace(const QList<ScintillaEdit *> *scintillas, QWidget *parent)
     : QFrame(parent), ui(new Ui::FindReplace), m_Scintillas(scintillas)
 {
   ui->setupUi(this);
@@ -46,15 +55,20 @@ FindReplace::FindReplace(QList<ScintillaEdit *> &scintillas, QWidget *parent)
 
   RDLineEdit *edit = new RDLineEdit(this);
   ui->findText->setLineEdit(edit);
+  RDLineEdit *replaceEdit = new RDLineEdit(this);
+  ui->replaceText->setLineEdit(replaceEdit);
 
   ui->findText->setAutoCompletion(false);
   ui->replaceText->setAutoCompletion(false);
 
   QObject::connect(edit, &RDLineEdit::keyPress, [this](QKeyEvent *event) {
-    if(event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+    if(event->key() == Qt::Key_Escape && !m_Scintillas)
     {
-      SearchDirection dir = m_direction;
-
+      emit closeRequested();
+    }
+    else if(event->key() == Qt::Key_F3 || event->key() == Qt::Key_Return ||
+            event->key() == Qt::Key_Enter)
+    {
       if(event->modifiers() & Qt::ShiftModifier)
         m_direction = SearchDirection::Up;
       else
@@ -62,12 +76,34 @@ FindReplace::FindReplace(QList<ScintillaEdit *> &scintillas, QWidget *parent)
 
       addHistory(ui->findText);
       performFind();
-
-      m_direction = dir;
+    }
+  });
+  QObject::connect(replaceEdit, &RDLineEdit::keyPress, [this](QKeyEvent *event) {
+    if(event->key() == Qt::Key_Escape && !m_Scintillas)
+    {
+      emit closeRequested();
+    }
+    else if(event->key() == Qt::Key_F3)
+    {
+      m_direction = event->modifiers() & Qt::ShiftModifier ? SearchDirection::Up
+                                                           : SearchDirection::Down;
+      performFind();
     }
   });
   QObject::connect(ui->replaceText->lineEdit(), &QLineEdit::returnPressed, this,
                    &FindReplace::on_replace_clicked);
+
+  QObject::connect(edit, &QLineEdit::textChanged, this, &FindReplace::searchChanged);
+  QObject::connect(ui->matchCase, &QToolButton::toggled, this, &FindReplace::searchChanged);
+  QObject::connect(ui->matchWord, &QToolButton::toggled, this, &FindReplace::searchChanged);
+  QObject::connect(ui->regexp, &QToolButton::toggled, this, &FindReplace::searchChanged);
+  QObject::connect(static_cast<QComboBox *>(ui->searchContext),
+                   static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
+                   &FindReplace::searchChanged);
+
+  setAttribute(Qt::WA_StyledBackground, true);
+  setObjectName(QStringLiteral("editorFindBar"));
+  setResultCount(0, 0);
 }
 
 FindReplace::~FindReplace()
@@ -171,6 +207,24 @@ QString FindReplace::replaceText()
   return ui->replaceText->currentText();
 }
 
+void FindReplace::setResultCount(int current, int total)
+{
+  if(total <= 0)
+    ui->matchCount->setText(tr("0 results"));
+  else
+    ui->matchCount->setText(tr("%1/%2").arg(qMax(1, current)).arg(total));
+}
+
+void FindReplace::setSearchError(const QString &message)
+{
+  ui->findText->lineEdit()->setToolTip(message);
+  ui->findText->lineEdit()->setStyleSheet(
+      message.isEmpty() ? QString()
+                        : QStringLiteral("QLineEdit { border: 1px solid #ff5647; }"));
+  if(!message.isEmpty())
+    ui->matchCount->setText(message);
+}
+
 void FindReplace::allowUserModeChange(bool allow)
 {
   ui->modeChangeFrame->setVisible(allow);
@@ -178,7 +232,7 @@ void FindReplace::allowUserModeChange(bool allow)
 
 void FindReplace::allowFindAll(bool allow)
 {
-  ui->searchContextLabel->setVisible(allow);
+  ui->findAll->setVisible(allow);
   ui->searchContext->setVisible(allow);
   if(!allow)
     ui->searchContext->setCurrentIndex(FindReplace::File);
@@ -195,6 +249,8 @@ void FindReplace::setReplaceMode(bool replacing)
   ui->replaceMode->setChecked(replacing);
 
   setWindowTitle(replacing ? tr("Find && Replace") : tr("Find"));
+  adjustSize();
+  emit layoutChanged();
 }
 
 void FindReplace::setDirection(SearchDirection dir)
@@ -213,7 +269,6 @@ void FindReplace::keyPressEvent(QKeyEvent *event)
   if(event->key() == Qt::Key_F3)
   {
     SearchDirection dir = m_direction;
-
     if(event->modifiers() & Qt::ShiftModifier)
       m_direction = SearchDirection::Up;
     else
@@ -225,7 +280,7 @@ void FindReplace::keyPressEvent(QKeyEvent *event)
   }
   else
   {
-    if(event->key() == Qt::Key_Escape)
+    if(event->key() == Qt::Key_Escape && m_DockManager)
     {
       // if we are in a floating area, hide on escape
       ToolWindowManagerArea *area = m_DockManager->areaOf(this);
@@ -302,13 +357,21 @@ void FindReplace::on_replaceMode_clicked()
   setReplaceMode(true);
 }
 
+void FindReplace::on_close_clicked()
+{
+  if(!m_Scintillas)
+    emit closeRequested();
+  else
+    hide();
+}
+
 ScintillaEdit *FindReplace::currentScintilla()
 {
   ScintillaEdit *cur = qobject_cast<ScintillaEdit *>(QApplication::focusWidget());
 
   if(cur == NULL)
   {
-    for(ScintillaEdit *s : m_Scintillas)
+    for(ScintillaEdit *s : *m_Scintillas)
     {
       if(s->isVisible())
       {
@@ -323,19 +386,19 @@ ScintillaEdit *FindReplace::currentScintilla()
 
 ScintillaEdit *FindReplace::nextScintilla(ScintillaEdit *cur)
 {
-  for(int i = 0; i < m_Scintillas.count(); i++)
+  for(int i = 0; i < m_Scintillas->count(); i++)
   {
-    if(m_Scintillas[i] == cur)
+    if((*m_Scintillas)[i] == cur)
     {
-      if(i + 1 < m_Scintillas.count())
-        return m_Scintillas[i + 1];
+      if(i + 1 < m_Scintillas->count())
+        return (*m_Scintillas)[i + 1];
 
-      return m_Scintillas[0];
+      return (*m_Scintillas)[0];
     }
   }
 
-  if(!m_Scintillas.isEmpty())
-    return m_Scintillas[0];
+  if(!m_Scintillas->isEmpty())
+    return (*m_Scintillas)[0];
 
   return NULL;
 }
@@ -480,11 +543,23 @@ void FindReplace::handleEditorKeypress(ScintillaEdit *editor, QKeyEvent *ev)
 
 void FindReplace::performFind()
 {
+  if(!m_Scintillas)
+  {
+    emit performFindRequested();
+    return;
+  }
+
   performFind(direction() == FindReplace::Down);
 }
 
 void FindReplace::performFindAll()
 {
+  if(!m_Scintillas)
+  {
+    emit performFindAllRequested();
+    return;
+  }
+
   ScintillaEdit *cur = currentScintilla();
 
   if(!cur)
@@ -524,7 +599,7 @@ void FindReplace::performFindAll()
   else
     m_FindAllResultString += tr(", in all files\n");
 
-  QList<ScintillaEdit *> scintillas = m_Scintillas;
+  QList<ScintillaEdit *> scintillas = *m_Scintillas;
 
   if(ctx == FindReplace::File)
     scintillas = {cur};
@@ -620,6 +695,12 @@ void FindReplace::performFindAll()
 
 void FindReplace::performReplace()
 {
+  if(!m_Scintillas)
+  {
+    emit performReplaceRequested();
+    return;
+  }
+
   ScintillaEdit *cur = currentScintilla();
 
   if(!cur)
@@ -679,6 +760,12 @@ void FindReplace::performReplace()
 
 void FindReplace::performReplaceAll()
 {
+  if(!m_Scintillas)
+  {
+    emit performReplaceAllRequested();
+    return;
+  }
+
   ScintillaEdit *cur = currentScintilla();
 
   if(!cur)
@@ -704,7 +791,7 @@ void FindReplace::performReplaceAll()
   // trash the find state for any incremental finds
   clearFindState();
 
-  QList<ScintillaEdit *> scintillas = m_Scintillas;
+  QList<ScintillaEdit *> scintillas = *m_Scintillas;
 
   if(ctx == FindReplace::File)
     scintillas = {cur};

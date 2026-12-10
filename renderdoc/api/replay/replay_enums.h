@@ -3032,6 +3032,12 @@ Note that a resource may be used for more than one thing in one event, see :clas
 
   The resource is written from the CPU, either directly as mapped memory or indirectly via a
   synchronous update.
+
+.. data:: Shader
+
+  The resource is a Shader bound for a draw or dispatch. Shader usage is represented by at most
+  one event per Shader resource, suitable for locating a representative pipeline state without
+  enumerating every event that binds it.
 )");
 enum class ResourceUsage : uint32_t
 {
@@ -3095,6 +3101,8 @@ enum class ResourceUsage : uint32_t
   Barrier,
 
   CPUWrite,
+
+  Shader,
 };
 
 DECLARE_REFLECTION_ENUM(ResourceUsage);
@@ -4347,6 +4355,14 @@ DOCUMENT(R"(The type of message received from or sent to an application target c
 .. data:: RequestShow
 
   The client has requested that the controller show itself (raise its window to the top).
+
+.. data:: MonitorLog
+
+  The target sent one or more API monitor log messages to the controller.
+
+.. data:: MonitorStatus
+
+  The target sent an API monitor status update to the controller.
 )");
 enum class TargetControlMessageType : uint32_t
 {
@@ -4361,6 +4377,8 @@ enum class TargetControlMessageType : uint32_t
   CaptureProgress,
   CapturableWindowCount,
   RequestShow,
+  MonitorLog,
+  MonitorStatus,
 };
 
 DECLARE_REFLECTION_ENUM(TargetControlMessageType);

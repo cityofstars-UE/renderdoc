@@ -552,6 +552,23 @@ void D3D12Descriptor::CopyFrom(const D3D12Descriptor &src)
   data.samp.idx = index;
 }
 
+bool D3D12Descriptor::ContentsEqual(const D3D12Descriptor &src) const
+{
+  // Undefined slots may not have a corresponding initialised native descriptor.
+  if(GetType() == D3D12DescriptorType::Undefined ||
+     src.GetType() == D3D12DescriptorType::Undefined)
+    return false;
+
+  D3D12Descriptor normalised;
+  memcpy(&normalised, &src, sizeof(normalised));
+  normalised.data.samp.heap = data.samp.heap;
+  normalised.data.samp.idx = data.samp.idx;
+
+  // Include every payload byte, including resource/counter IDs and unused union storage. Differing
+  // padding can only reject an otherwise redundant update; it must never broaden equivalence.
+  return memcmp(this, &normalised, sizeof(normalised)) == 0;
+}
+
 void D3D12Descriptor::GetRefIDs(ResourceId &id, ResourceId &id2, FrameRefType &ref)
 {
   id = ResourceId();
@@ -2836,8 +2853,8 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PatchShaderTableCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PatchShaderTableCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -2864,8 +2881,8 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
 
     SAFE_RELEASE(shader);
 
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_CopyShaderTableCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_CopyShaderTableCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -2980,7 +2997,7 @@ void D3D12RTManager::InitRayDispatchPatchingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PrepareRayIndirectExecuteCS",
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PrepareRayIndirectExecuteCS",
                                D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
@@ -3121,7 +3138,7 @@ void D3D12RTManager::InitTLASInstanceCopyingResources()
     // PipelineState
     ID3DBlob *shader = NULL;
     rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PrepareTLASCopyIndirectExecuteCS",
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PrepareTLASCopyIndirectExecuteCS",
                                D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
@@ -3149,8 +3166,8 @@ void D3D12RTManager::InitTLASInstanceCopyingResources()
 
     SAFE_RELEASE(shader);
 
-    shaderCache->GetShaderBlob(hlsl, "RENDERDOC_CopyBLASInstanceCS", D3DCOMPILE_WARNINGS_ARE_ERRORS,
-                               {}, "cs_5_0", &shader);
+    shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_CopyBLASInstanceCS",
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
     if(shader)
     {
@@ -3258,7 +3275,7 @@ void D3D12RTManager::InitReplayBlasPatchingResources()
       // PipelineState
       ID3DBlob *shader = NULL;
       rdcstr hlsl = GetEmbeddedResource(raytracing_hlsl);
-      shaderCache->GetShaderBlob(hlsl, "RENDERDOC_PatchAccStructAddressCS",
+      shaderCache->GetShaderBlob(hlsl.c_str(), "RENDERDOC_PatchAccStructAddressCS",
                                  D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "cs_5_0", &shader);
 
       if(shader)
@@ -3658,7 +3675,17 @@ void D3D12ResourceManager::ResolveDeferredWrappers()
   }
 
   for(ID3D12DeviceChild *wrapper : wrappers)
-    AddWrapper(wrapper, Unwrap(wrapper));
+  {
+    ID3D12DeviceChild *real = Unwrap(wrapper);
+    if(real)
+    {
+      AddWrapper(wrapper, real);
+    }
+    else
+    {
+      RDCWARN("ResolveDeferredWrappers: skipping wrapper with NULL real object (failed PSO creation?)");
+    }
+  }
 }
 
 void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,
@@ -3719,7 +3746,7 @@ void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,
 
     if(trans.Subresources.NumMipLevels == 0)
     {
-      size_t first = 0;
+      size_t first = trans.Subresources.IndexOrFirstMipLevel;
       if(trans.Subresources.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
         first = 0;
 
@@ -3737,30 +3764,38 @@ void D3D12ResourceManager::ApplyBarriers(BarrierSet &barriers,
           break;
       }
     }
-
-    D3D12_RESOURCE_DESC desc = trans.pResource->GetDesc();
-
-    UINT arrays = RDCMAX((UINT16)1, desc.DepthOrArraySize);
-    if(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-      arrays = 1;
-    UINT mips = RDCMAX((UINT16)1, desc.MipLevels);
-
-    for(UINT p = trans.Subresources.FirstPlane; p < trans.Subresources.NumPlanes; p++)
+    else
     {
-      for(UINT a = trans.Subresources.FirstArraySlice; a < trans.Subresources.NumArraySlices; a++)
-      {
-        for(UINT m = trans.Subresources.IndexOrFirstMipLevel; m < trans.Subresources.NumMipLevels; m++)
-        {
-          UINT sub = ((p * arrays) + a) * mips + m;
+      D3D12_RESOURCE_DESC desc = trans.pResource->GetDesc();
 
-          // layout must either match StateBefore, be undefined, or else be in the common state
-          BARRIER_ASSERT(
-              "Mismatching before state",
-              (st[sub].IsLayout() && st[sub].ToLayout() == trans.LayoutBefore) ||
-                  trans.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-                  (st[sub].IsStates() && st[sub].ToStates() == D3D12_RESOURCE_STATE_COMMON),
-              st[sub], trans.LayoutBefore, sub);
-          st[sub] = D3D12ResourceLayout::FromLayout(trans.LayoutAfter);
+      UINT arrays = RDCMAX((UINT16)1, desc.DepthOrArraySize);
+      if(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        arrays = 1;
+      UINT mips = RDCMAX((UINT16)1, desc.MipLevels);
+
+      UINT endPlane = trans.Subresources.FirstPlane + trans.Subresources.NumPlanes;
+      UINT endArray = trans.Subresources.FirstArraySlice + trans.Subresources.NumArraySlices;
+      UINT endMip = trans.Subresources.IndexOrFirstMipLevel + trans.Subresources.NumMipLevels;
+
+      for(UINT p = trans.Subresources.FirstPlane; p < endPlane; p++)
+      {
+        for(UINT a = trans.Subresources.FirstArraySlice; a < endArray; a++)
+        {
+          for(UINT m = trans.Subresources.IndexOrFirstMipLevel; m < endMip; m++)
+          {
+            UINT sub = ((p * arrays) + a) * mips + m;
+            if(sub >= st.size())
+              continue;
+
+            // layout must either match StateBefore, be undefined, or else be in the common state
+            BARRIER_ASSERT(
+                "Mismatching before state",
+                (st[sub].IsLayout() && st[sub].ToLayout() == trans.LayoutBefore) ||
+                    trans.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                    (st[sub].IsStates() && st[sub].ToStates() == D3D12_RESOURCE_STATE_COMMON),
+                st[sub], trans.LayoutBefore, sub);
+            st[sub] = D3D12ResourceLayout::FromLayout(trans.LayoutAfter);
+          }
         }
       }
     }
@@ -3793,6 +3828,10 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
   }
   else if(srcState.IsLayout() && dstState.IsLayout())
   {
+    if(dstState.ToLayout() == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+       srcState.ToLayout() == dstState.ToLayout())
+      return;
+
     D3D12_TEXTURE_BARRIER b = {};
 
     b.LayoutBefore = srcState.ToLayout();
@@ -3803,8 +3842,6 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
     b.LayoutAfter = dstState.ToLayout();
     if(b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED)
       b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-    if(b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
-      b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
     b.Subresources.IndexOrFirstMipLevel = (UINT)subresource;
     b.pResource = res;
 
@@ -3829,6 +3866,8 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
         barriers.barriers.push_back(b);
       }
 
+      if(dstState.ToLayout() != D3D12_BARRIER_LAYOUT_UNDEFINED &&
+         dstState.ToLayout() != D3D12_BARRIER_LAYOUT_COMMON)
       {
         D3D12_TEXTURE_BARRIER b = {};
 
@@ -3838,10 +3877,6 @@ void AddStateResetBarrier(D3D12ResourceLayout srcState, D3D12ResourceLayout dstS
         b.AccessAfter = D3D12_BARRIER_ACCESS_COMMON;
         b.SyncAfter = D3D12_BARRIER_SYNC_ALL;
         b.LayoutAfter = dstState.ToLayout();
-        if(b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED)
-          b.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
-        if(b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
-          b.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
         b.Subresources.IndexOrFirstMipLevel = (UINT)subresource;
         b.pResource = res;
 

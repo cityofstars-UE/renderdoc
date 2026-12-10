@@ -358,13 +358,13 @@ void D3D12Replay::PatchQuadWritePS(D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC &pi
 
     if(dxil)
     {
-      m_pDevice->GetShaderCache()->GetShaderBlob(hlsl, "RENDERDOC_QuadOverdrawPS",
+      m_pDevice->GetShaderCache()->GetShaderBlob(hlsl.c_str(), "RENDERDOC_QuadOverdrawPS",
                                                  D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "ps_6_0",
                                                  &quadWriteBlob);
     }
     else
     {
-      m_pDevice->GetShaderCache()->GetShaderBlob(hlsl, "RENDERDOC_QuadOverdrawPS",
+      m_pDevice->GetShaderCache()->GetShaderBlob(hlsl.c_str(), "RENDERDOC_QuadOverdrawPS",
                                                  D3DCOMPILE_WARNINGS_ARE_ERRORS, {}, "ps_5_1",
                                                  &quadWriteBlob);
     }
@@ -401,7 +401,7 @@ void D3D12Replay::PatchQuadWritePS(D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC &pi
   bytebuf rastFeedingBytes((const byte *)rastFeeding->pShaderBytecode, rastFeeding->BytecodeLength);
 
   // get the DXBC for the previous stage
-  DXBC::DXBCContainer rastFeedingDXBC(rastFeedingBytes);
+  DXBC::DXBCContainer rastFeedingDXBC(rastFeedingBytes, rdcstr(), GraphicsAPI::D3D12, ~0U, ~0U);
 
   bytebuf patchedDXBC((const byte *)quadWriteBlob->GetBufferPointer(),
                       quadWriteBlob->GetBufferSize());
@@ -422,7 +422,7 @@ void D3D12Replay::PatchQuadWritePS(D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC &pi
   if(!D3D12_Debug_OverlayDumpDirPath().empty())
     FileIO::WriteAll(D3D12_Debug_OverlayDumpDirPath() + "/before_quadps.dxbc", patchedDXBC);
 
-  DXBC::DXBCContainer quadOverdrawDXBC(patchedDXBC);
+  DXBC::DXBCContainer quadOverdrawDXBC(patchedDXBC, rdcstr(), GraphicsAPI::D3D12, ~0U, ~0U);
 
   if(dxil)
   {
@@ -870,6 +870,8 @@ void D3D12Replay::PatchQuadWritePS(D3D12_EXPANDED_PIPELINE_STATE_STREAM_DESC &pi
   if(!D3D12_Debug_OverlayDumpDirPath().empty())
     FileIO::WriteAll(D3D12_Debug_OverlayDumpDirPath() + "/after_quadps.dxbc", patchedPs);
 
+  DXBC::DXBCContainer(patchedPs, rdcstr(), GraphicsAPI::D3D12, ~0U, ~0U).GetDisassembly(false);
+
   pipeDesc.PS.pShaderBytecode = patchedPs.data();
   pipeDesc.PS.BytecodeLength = patchedPs.size();
 }
@@ -902,6 +904,7 @@ RenderOutputSubresource D3D12Replay::GetRenderOutputSubresource(ResourceId id)
 ResourceId D3D12Replay::RenderOverlay(ResourceId texid, FloatVector clearCol, DebugOverlay overlay,
                                       uint32_t eventId, const rdcarray<uint32_t> &passEvents)
 {
+  m_pDevice->InvalidateLiveForward("overlayAnalysis");
   ID3D12Resource *resource = NULL;
 
   {
@@ -1159,7 +1162,21 @@ ResourceId D3D12Replay::RenderOverlay(ResourceId texid, FloatVector clearCol, De
       for(D3D12_RECT &r : rs.scissors)
         r = {0, 0, 32768, 32768};
 
-      m_pDevice->ReplayLog(0, eventId, eReplay_OnlyDraw);
+      const rdcarray<uint32_t> &multiActionEvents = m_OverlayMultiActionEvents;
+
+      if(!multiActionEvents.empty())
+      {
+        D3D12RenderState overlayState = rs;
+        for(uint32_t childEID : multiActionEvents)
+        {
+          rs = overlayState;
+          m_pDevice->ReplayLog(0, childEID, eReplay_OnlyDraw);
+        }
+      }
+      else
+      {
+        m_pDevice->ReplayLog(0, eventId, eReplay_OnlyDraw);
+      }
 
       rs = prev;
 
@@ -1355,7 +1372,21 @@ ResourceId D3D12Replay::RenderOverlay(ResourceId texid, FloatVector clearCol, De
       rs.rts[0] = *GetWrapped(rtv);
       RDCEraseEl(rs.dsv);
 
-      m_pDevice->ReplayLog(0, eventId, eReplay_OnlyDraw);
+      const rdcarray<uint32_t> &multiActionEvents = m_OverlayMultiActionEvents;
+
+      if(!multiActionEvents.empty())
+      {
+        D3D12RenderState overlayState = rs;
+        for(uint32_t childEID : multiActionEvents)
+        {
+          rs = overlayState;
+          m_pDevice->ReplayLog(0, childEID, eReplay_OnlyDraw);
+        }
+      }
+      else
+      {
+        m_pDevice->ReplayLog(0, eventId, eReplay_OnlyDraw);
+      }
 
       rs = prev;
 

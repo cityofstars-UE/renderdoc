@@ -184,10 +184,6 @@ struct PyObjectRefCounter
   PyObjectRefCounter(const PyObjectRefCounter &o) { obj = Py_NewRef(o.obj); }
   ~PyObjectRefCounter()
   {
-    // Qt can release pending callbacks after Python has shut down.
-    if(!Py_IsInitialized())
-      return;
-
     // it may not be safe at the point this is destroyed to decref the object. For example if a
     // python lambda is passed into a C++ invoke function, we will be holding the only reference to
     // that lambda here when the async invoke completes and destroyed the std::function wrapping it.
@@ -253,6 +249,8 @@ struct varfunc
 
     PyObject *result = DoFunctionCall(func, args);
 
+    Py_DECREF(args);
+
     if(result == NULL)
     {
       HandleCallbackFailure(global_handle, exHandle);
@@ -270,8 +268,10 @@ struct ScopedFuncCall
 {
   ScopedFuncCall(PyObject *h)
   {
-    handle = Py_XNewRef(h);
     gil = PyGILState_Ensure();
+    // Native replay calls may have released the GIL before invoking a callback.
+    // Acquire it before touching the callback's Python handle, including INCREF.
+    handle = Py_XNewRef(h);
   }
 
   ~ScopedFuncCall()

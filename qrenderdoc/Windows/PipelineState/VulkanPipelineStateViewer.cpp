@@ -30,6 +30,7 @@
 #include <QScrollBar>
 #include <QXmlStreamWriter>
 #include "Code/Resources.h"
+#include "Widgets/ComputeDebugSelector.h"
 #include "Widgets/Extended/RDHeaderView.h"
 #include "flowlayout/FlowLayout.h"
 #include "toolwindowmanager/ToolWindowManager.h"
@@ -123,14 +124,11 @@ Q_DECLARE_METATYPE(VulkanBufferTag);
 
 struct VulkanTextureTag
 {
-  VulkanTextureTag() { compType = CompType::Typeless; }
-  VulkanTextureTag(ResourceId id, CompType ty)
+  VulkanTextureTag() = default;
+  VulkanTextureTag(const Descriptor &desc) : descriptor(desc)
   {
-    ID = id;
-    compType = ty;
   }
-  ResourceId ID;
-  CompType compType;
+  Descriptor descriptor;
 };
 
 Q_DECLARE_METATYPE(VulkanTextureTag);
@@ -140,6 +138,8 @@ VulkanPipelineStateViewer::VulkanPipelineStateViewer(ICaptureContext &ctx,
     : QFrame(parent), ui(new Ui::VulkanPipelineStateViewer), m_Ctx(ctx), m_Common(common)
 {
   ui->setupUi(this);
+
+  m_ComputeDebugSelector = new ComputeDebugSelector(this);
 
   const QIcon &action = Icons::action();
   const QIcon &action_hover = Icons::action_hover();
@@ -259,10 +259,8 @@ VulkanPipelineStateViewer::VulkanPipelineStateViewer(ICaptureContext &ctx,
   ui->tsDescGroup->setCollapsed(true);
   ui->msDescGroup->setCollapsed(true);
 
-  QObject::connect(ui->computeDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::computeDebugSelector_clicked);
-  QObject::connect(ui->pixelDebugSelector, &QToolButton::clicked, &m_Common,
-                   &PipelineStateViewer::pixelDebugSelector_clicked);
+  QObject::connect(m_ComputeDebugSelector, &ComputeDebugSelector::beginDebug, this,
+                   &VulkanPipelineStateViewer::computeDebugSelector_beginDebug);
 
   for(QToolButton *b : editButtons)
     QObject::connect(b, &QToolButton::clicked, &m_Common, &PipelineStateViewer::shaderEdit_clicked);
@@ -565,6 +563,7 @@ VulkanPipelineStateViewer::~VulkanPipelineStateViewer()
 {
   m_CombinedImageSamplers.clear();
   delete ui;
+  delete m_ComputeDebugSelector;
 }
 
 void VulkanPipelineStateViewer::OnCaptureLoaded()
@@ -604,7 +603,7 @@ ResourceId VulkanPipelineStateViewer::GetResource(RDTreeWidgetItem *item)
   else if(tag.canConvert<VulkanTextureTag>())
   {
     VulkanTextureTag texTag = tag.value<VulkanTextureTag>();
-    return texTag.ID;
+    return texTag.descriptor.resource;
   }
   else if(tag.canConvert<VulkanBufferTag>())
   {
@@ -634,6 +633,35 @@ ResourceId VulkanPipelineStateViewer::GetResource(RDTreeWidgetItem *item)
   }
 
   return ResourceId();
+}
+
+bool VulkanPipelineStateViewer::GetTextureHistoryDetails(RDTreeWidgetItem *item,
+                                                         Subresource &subresource,
+                                                         CompType &typeCast)
+{
+  subresource = Subresource();
+
+  ResourceId resource = GetResource(item);
+  TextureDescription *tex = m_Ctx.GetTexture(resource);
+  if(tex == NULL)
+    return false;
+
+  typeCast = tex->format.compType;
+
+  QVariant tag = item->tag();
+  if(tag.canConvert<VulkanTextureTag>())
+  {
+    const Descriptor &descriptor = tag.value<VulkanTextureTag>().descriptor;
+    if(descriptor.resource == resource)
+    {
+      subresource.mip = descriptor.firstMip;
+      subresource.slice = descriptor.firstSlice;
+      typeCast = descriptor.format.compType;
+    }
+  }
+
+  subresource.sample = tex->msSamp > 1 ? TextureDisplay::ResolveSamples : 0;
+  return true;
 }
 
 void VulkanPipelineStateViewer::on_showUnused_toggled(bool checked)
@@ -1113,7 +1141,6 @@ void VulkanPipelineStateViewer::clearState()
   ui->stencils->clear();
 
   ui->computeDebugSelector->setEnabled(false);
-  ui->pixelDebugSelector->setEnabled(false);
 
   ui->conditionalRenderingGroup->setVisible(false);
   ui->csConditionalRenderingGroup->setVisible(false);
@@ -1319,7 +1346,7 @@ void VulkanPipelineStateViewer::addResourceRow(const ShaderResource *shaderRes,
         restype = tex->type;
         samples = tex->msSamp;
 
-        tag = QVariant::fromValue(VulkanTextureTag(descriptor.resource, descriptor.format.compType));
+        tag = QVariant::fromValue(VulkanTextureTag(descriptor));
       }
 
       // if not a texture, it must be a buffer
@@ -2353,10 +2380,7 @@ void VulkanPipelineStateViewer::setState()
                   return aBind.second < bBind.second;
 
                 // for non-sets, sort by interface index
-                if(a.access.index != b.access.index)
-                  return a.access.index < b.access.index;
-
-                return a.access.arrayElement < b.access.arrayElement;
+                return a.access.index < b.access.index;
               });
 
     for(const UsedDescriptor &used : descriptors)
@@ -3004,7 +3028,7 @@ void VulkanPipelineStateViewer::setState()
               {slotname, resName, typeName, dimensions, format, samples, QString()});
 
           if(tex)
-            node->setTag(QVariant::fromValue(VulkanTextureTag(p.resource, p.format.compType)));
+            node->setTag(QVariant::fromValue(VulkanTextureTag(p)));
 
           if(p.resource == ResourceId())
             setEmptyRow(node);
@@ -3175,7 +3199,56 @@ void VulkanPipelineStateViewer::setState()
   ui->stencils->clearSelection();
   ui->stencils->endUpdate();
 
-  m_Common.SetupDebugSelectors(ui->computeDebugSelector, ui->pixelDebugSelector);
+  // set up thread debugging inputs
+  bool enableDebug = m_Ctx.APIProps().shaderDebugging && state.computeShader.reflection &&
+                     state.computeShader.reflection->debugInfo.debuggable && action &&
+                     (action->flags & ActionFlags::Dispatch);
+  if(enableDebug)
+  {
+    // Validate dispatch/threadgroup dimensions
+    enableDebug &= action->dispatchDimension[0] > 0;
+    enableDebug &= action->dispatchDimension[1] > 0;
+    enableDebug &= action->dispatchDimension[2] > 0;
+
+    const rdcfixedarray<uint32_t, 3> &threadDims =
+        (action->dispatchThreadsDimension[0] == 0)
+            ? state.computeShader.reflection->dispatchThreadsDimension
+            : action->dispatchThreadsDimension;
+    enableDebug &= threadDims[0] > 0;
+    enableDebug &= threadDims[1] > 0;
+    enableDebug &= threadDims[2] > 0;
+  }
+
+  if(enableDebug)
+  {
+    ui->computeDebugSelector->setEnabled(true);
+
+    // set maximums for CS debugging
+    m_ComputeDebugSelector->SetThreadBounds(
+        action->dispatchDimension, (action->dispatchThreadsDimension[0] == 0)
+                                       ? state.computeShader.reflection->dispatchThreadsDimension
+                                       : action->dispatchThreadsDimension);
+
+    ui->computeDebugSelector->setToolTip(
+        tr("Debug this compute shader by specifying group/thread ID or dispatch ID"));
+  }
+  else
+  {
+    ui->computeDebugSelector->setEnabled(false);
+
+    if(!m_Ctx.APIProps().shaderDebugging)
+      ui->computeDebugSelector->setToolTip(tr("This API does not support shader debugging"));
+    else if(!action || !(action->flags & ActionFlags::Dispatch))
+      ui->computeDebugSelector->setToolTip(tr("No dispatch selected"));
+    else if(!state.computeShader.reflection)
+      ui->computeDebugSelector->setToolTip(tr("No compute shader bound"));
+    else if(!state.computeShader.reflection->debugInfo.debuggable)
+      ui->computeDebugSelector->setToolTip(
+          tr("This shader doesn't support debugging: %1")
+              .arg(state.computeShader.reflection->debugInfo.debugStatus));
+    else
+      ui->computeDebugSelector->setToolTip(tr("Invalid dispatch/threadgroup dimensions."));
+  }
 }
 
 void VulkanPipelineStateViewer::resource_itemActivated(RDTreeWidgetItem *item, int column)
@@ -3191,7 +3264,7 @@ void VulkanPipelineStateViewer::resource_itemActivated(RDTreeWidgetItem *item, i
   {
     VulkanTextureTag vtex = tag.value<VulkanTextureTag>();
 
-    TextureDescription *tex = m_Ctx.GetTexture(vtex.ID);
+    TextureDescription *tex = m_Ctx.GetTexture(vtex.descriptor.resource);
 
     if(tex)
     {
@@ -3207,7 +3280,7 @@ void VulkanPipelineStateViewer::resource_itemActivated(RDTreeWidgetItem *item, i
         if(!m_Ctx.HasTextureViewer())
           m_Ctx.ShowTextureViewer();
         ITextureViewer *viewer = m_Ctx.GetTextureViewer();
-        viewer->ViewTexture(tex->resourceId, vtex.compType, true);
+        viewer->ViewTexture(tex->resourceId, vtex.descriptor.format.compType, true);
       }
 
       return;
@@ -5504,4 +5577,103 @@ void VulkanPipelineStateViewer::on_meshView_clicked()
   if(!m_Ctx.HasMeshPreview())
     m_Ctx.ShowMeshPreview();
   ToolWindowManager::raiseToolWindow(m_Ctx.GetMeshPreview()->Widget());
+}
+
+void VulkanPipelineStateViewer::on_computeDebugSelector_clicked()
+{
+  // Check whether debugging is valid for this event before showing the dialog
+  if(!m_Ctx.APIProps().shaderDebugging)
+    return;
+
+  if(!m_Ctx.IsCaptureLoaded())
+    return;
+
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  RDDialog::show(m_ComputeDebugSelector);
+}
+
+void VulkanPipelineStateViewer::computeDebugSelector_beginDebug(
+    const rdcfixedarray<uint32_t, 3> &group, const rdcfixedarray<uint32_t, 3> &thread)
+{
+  const ActionDescription *action = m_Ctx.CurAction();
+
+  if(!action)
+    return;
+
+  const ShaderReflection *shaderDetails =
+      m_Ctx.CurPipelineState().GetShaderReflection(ShaderStage::Compute);
+
+  if(!shaderDetails)
+    return;
+
+  // The progress dialog can publish a newer event while this debug request is running.
+  // Retain the reflection used to start the request until the viewer has taken its own copy.
+  const ShaderReflection shaderSnapshot(*shaderDetails);
+  shaderDetails = &shaderSnapshot;
+  const ResourceId pipeline = m_Ctx.CurPipelineState().GetComputePipelineObject();
+
+  struct threadSelect
+  {
+    rdcfixedarray<uint32_t, 3> g;
+    rdcfixedarray<uint32_t, 3> t;
+  } debugThread = {
+      // g[]
+      {group[0], group[1], group[2]},
+      // t[]
+      {thread[0], thread[1], thread[2]},
+  };
+
+  bool done = false;
+  ShaderDebugTrace *trace = NULL;
+
+  m_Ctx.Replay().AsyncInvoke([&trace, &done, debugThread](IReplayController *r) {
+    trace = r->DebugThread(debugThread.g, debugThread.t);
+
+    if(trace->debugger == NULL)
+    {
+      r->FreeTrace(trace);
+      trace = NULL;
+    }
+
+    done = true;
+  });
+
+  QString debugContext = lit("Group [%1,%2,%3] Thread [%4,%5,%6]")
+                             .arg(group[0])
+                             .arg(group[1])
+                             .arg(group[2])
+                             .arg(thread[0])
+                             .arg(thread[1])
+                             .arg(thread[2]);
+
+  // wait a short while before displaying the progress dialog (which won't show if we're already
+  // done by the time we reach it)
+  for(int i = 0; !done && i < 100; i++)
+    QThread::msleep(5);
+
+  ShowProgressDialog(this, tr("Debugging %1").arg(debugContext), [&done]() { return done; });
+
+  if(!trace)
+  {
+    RDDialog::critical(
+        this, tr("Error debugging"),
+        tr("Error debugging thread - make sure a valid group and thread is selected"));
+    return;
+  }
+
+  // viewer takes ownership of the trace
+  IShaderViewer *s = m_Ctx.DebugShader(
+      shaderDetails, pipeline, trace, debugContext);
+
+  m_Ctx.AddDockWindow(s->Widget(), DockReference::AddTo, this);
 }

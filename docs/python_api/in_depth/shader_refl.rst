@@ -20,7 +20,7 @@ RenderDoc maps all kinds of resource bindings into four different broad categori
 
     These are bindings which are formatted as plain values, and are read-only to the shader. The most common example would be constant/uniform buffers. Depending on the API there may be multiple ways for these buffers to be bound but any buffer which is intended to be used only for small amounts of constant data will be listed as a constant block.
 
-    Bindings which *could* be written to but are either marked read-only or are coincidentally only read from are not included here. 
+    Bindings which *could* be written to but are either marked read-only or are coincidentally only read from are not included here.
 
 #. Samplers (:class:`~renderdoc.ShaderSampler`)
 
@@ -75,7 +75,7 @@ D3D11
 
 D3D12
     In D3D12 the only types of constant blocks are constant buffers. These may be bound either via root constants, root descriptors, through a root table. :data:`~renderdoc.ConstantBlock.bufferBacked` will be ``True`` on all of the constant blocks. The shader itself does not specify if a constant buffer will be set from a real buffer or root constants, so the reflection does not give this information.
-    
+
     Constant buffers accessed via ``ResourceDescriptorHeap`` will not be listed in the shader reflection - as of the time of writing DXC does not emit any reflection data for such resources and so they can't be described.
 
 OpenGL
@@ -85,7 +85,7 @@ OpenGL
 
 Vulkan
     Vulkan has several different types of constant block.
-    
+
     A uniform buffer is backed by normal memory and so will present as a constant block with no flags other than :data:`~renderdoc.ConstantBlock.bufferBacked` set to ``True``.
 
     The push constants region will have :data:`~renderdoc.ConstantBlock.bufferBacked` set to ``False`` and :data:`~renderdoc.ConstantBlock.inlineDataBytes` will be ``True``.
@@ -115,7 +115,7 @@ For buffer-type bindings, :data:`~renderdoc.ShaderResource.variableType` gives t
 
 D3D11 & D3D12
     On D3D read-only resources map directly to shader resource views (SRVs). All types of SRV bindings are represented in read-only resources, and for D3D12, acceleration structures are *not* considered texture resources.
-    
+
     On D3D a ``StructuredBuffer`` maps to :data:`~renderdoc.DescriptorType.Buffer` and a ``Buffer`` maps to :data:`~renderdoc.DescriptorType.TypedBuffer` as the latter allows for format conversion and lists at most one vector type as its element type.
 
     For buffer resources the :data:`~renderdoc.ShaderResource.variableType` is the structure in an array of structures layout buffer.

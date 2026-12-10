@@ -227,7 +227,7 @@ enum InitPolicy
 // Return the initialization/reset requirements for a FrameRefType
 inline InitReqType InitReq(FrameRefType refType, InitPolicy policy, bool initialized)
 {
-  if(eFrameRef_Minimum > refType || refType > eFrameRef_Maximum)
+  if(refType > eFrameRef_Maximum)
     return eInitReq_Copy;
 #define COPY_ONCE (initialized ? eInitReq_None : eInitReq_Copy)
 #define CLEAR_ONCE (initialized ? eInitReq_None : eInitReq_Clear)
@@ -580,6 +580,10 @@ public:
   void AddResource(ResourceId id, WrappedResourceType res);
   bool HasResource(ResourceId id);
   WrappedResourceType GetResource(ResourceId id, bool optional = false);
+  // Resolve exactly the resource registered under ``id`` without following a
+  // replay replacement. Checked replacement code uses this to validate the
+  // canonical captured object's type/ABI independently from an active target.
+  WrappedResourceType GetResourceWithoutReplacement(ResourceId id, bool optional = false);
   void ReleaseResource(ResourceId id);
 
   // insert the chunks for the resources referenced in the frame
@@ -1550,9 +1554,17 @@ void ResourceManager<Configuration>::InsertInitialContentsChunks(WriteSerialiser
   End_PrepareInitialBatch();
 
   rdcarray<ResourceId> resources = InitialContentResources();
+  RDCLOG("Beginning serialization of %u initial content resources against %u referenced...",
+         (uint32_t)resources.size(), (uint32_t)m_FrameReferencedResources.size());
   for(auto it = resources.begin(); it != resources.end(); ++it)
   {
     ResourceId id = *it;
+
+    if(((uint32_t)idx % 500) == 0 || (uint32_t)idx == (uint32_t)resources.size())
+    {
+      RDCLOG("Serialising initial states: %u / %u (%.1f%%) - dirty: %u, skipped: %u",
+             (uint32_t)idx, (uint32_t)resources.size(), (float(idx) / float(resources.size())) * 100.0f, dirty, skipped);
+    }
 
     RenderDoc::Inst().SetProgress(CaptureProgress::SerialiseInitialStates, idx / num);
     idx += 1.0f;
@@ -1876,6 +1888,27 @@ typename Configuration::WrappedResourceType ResourceManager<Configuration>::GetR
     if(it != m_ResourceMap.end())
       return it->second;
   }
+
+  return (WrappedResourceType)RecordType::NullResource;
+}
+
+template <typename Configuration>
+typename Configuration::WrappedResourceType
+ResourceManager<Configuration>::GetResourceWithoutReplacement(ResourceId id, bool optional)
+{
+  SCOPED_LOCK_OPTIONAL(m_Lock, m_Capturing);
+
+  if(id == ResourceId())
+    return (WrappedResourceType)RecordType::NullResource;
+
+#if DISABLED(RDOC_RELEASE)
+  if(!optional)
+    RDCASSERT(m_ResourceMap.find(id) != m_ResourceMap.end(), id);
+#endif
+
+  auto it = m_ResourceMap.find(id);
+  if(it != m_ResourceMap.end())
+    return it->second;
 
   return (WrappedResourceType)RecordType::NullResource;
 }

@@ -259,15 +259,6 @@ private:
   void LatchSOProperties();
 
   void AddUsage(const ActionDescription &a);
-  void AddEventResourceUsage(ResourceId id, ResourceUsage usage)
-  {
-    AddResourceUsage(id, m_CurEventID, usage);
-  }
-  void AddResourceUsage(ResourceId id, uint32_t eid, ResourceUsage usage)
-  {
-    RDCASSERTNOTEQUAL(id, ResourceId());
-    m_ResourceUses[id].push_back(EventUsage(eid, usage));
-  }
 
   void AddEvent();
   void AddAction(const ActionDescription &a);
@@ -382,9 +373,21 @@ public:
   void MarkResourceReferenced(ResourceId id, FrameRefType refType);
 
   rdcarray<EventUsage> GetUsage(ResourceId id) { return m_ResourceUses[id]; }
+  const rdcarray<EventUsage> *GetCheckpointUsage(ResourceId id) const
+  {
+    const auto found = m_ResourceUses.find(id);
+    return found == m_ResourceUses.end() ? NULL : &found->second;
+  }
   void ClearMaps();
 
   uint32_t GetEventID() { return m_CurEventID; }
+  const rdcarray<APIEvent> &GetReplayEvents() const { return m_Events; }
+  bool HasOpenReplayMaps() const { return !m_OpenMaps.empty(); }
+  void RestoreCheckpointEvent(uint32_t eventId)
+  {
+    m_CurEventID = eventId;
+    m_CurEvents.clear();
+  }
   const APIEvent &GetEvent(uint32_t eventId) const;
 
   const ActionDescription &GetRootDraw() { return m_ParentAction; }

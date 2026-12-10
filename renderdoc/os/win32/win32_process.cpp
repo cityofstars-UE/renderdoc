@@ -249,9 +249,20 @@ extern "C" __declspec(dllexport) void __cdecl INTERNAL_ApplyEnvMods(void *ignore
   Process::ApplyEnvironmentModification();
 }
 
-void InjectDLL(HANDLE hProcess, rdcwstr libName)
+HMODULE InjectDLL(HANDLE hProcess, rdcwstr libName)
 {
+  // Remote LoadLibraryW returns the module handle, but a thread exit code is only 32-bit while
+  // the handle is pointer-sized. The value is therefore only used as a yes/no signal - the real
+  // base address still comes from enumerating the target's modules.
   wchar_t dllPath[MAX_PATH + 1] = {0};
+
+  if(libName.length() > MAX_PATH)
+  {
+    RDCERR("DLL path is too long to inject (%u chars): '%ls'", (uint32_t)libName.length(),
+           libName.c_str());
+    return NULL;
+  }
+
   wcscpy_s(dllPath, libName.c_str());
 
   static HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
@@ -259,7 +270,7 @@ void InjectDLL(HANDLE hProcess, rdcwstr libName)
   if(kernel32 == NULL)
   {
     RDCERR("Couldn't get handle for kernel32.dll");
-    return;
+    return NULL;
   }
 
   void *remoteMem =
@@ -275,7 +286,19 @@ void InjectDLL(HANDLE hProcess, rdcwstr libName)
       if(hThread)
       {
         WaitForSingleObject(hThread, INFINITE);
+
+        DWORD exitCode = 0;
+        BOOL gotExit = GetExitCodeThread(hThread, &exitCode);
         CloseHandle(hThread);
+
+        RDCLOG("Remote LoadLibraryW('%ls'): exit code 0x%08x (read=%d)", libName.c_str(),
+               exitCode, gotExit);
+
+        VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+
+        // a non-zero low half means LoadLibraryW handed back a handle, i.e. the DLL is in the
+        // process. 0 means the load failed (missing dependency, blocked, protected process).
+        return (gotExit && exitCode != 0) ? (HMODULE)(uintptr_t)exitCode : NULL;
       }
       else
       {
@@ -294,6 +317,8 @@ void InjectDLL(HANDLE hProcess, rdcwstr libName)
   {
     RDCERR("Couldn't allocate remote memory for DLL '%ls': %u", libName.c_str(), GetLastError());
   }
+
+  return NULL;
 }
 
 uintptr_t FindRemoteDLL(DWORD pid, rdcstr libName)
@@ -711,8 +736,8 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
       CloseHandle(hProcess);
       RDResult result;
       SET_ERROR_RESULT(result, ResultCode::IncompatibleProcess,
-                       "Can't capture 64-bit program with 32-bit build of RenderDoc. Please run a "
-                       "64-bit build of RenderDoc");
+                       "Can't capture 64-bit program with 32-bit build. Please run a "
+                       "64-bit build");
       return {result, 0};
     }
   }
@@ -735,7 +760,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
       renderdocPath[idx] = 0;
 
-      wcscat_s(renderdocPath, L"\\Win32\\Development\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\Win32\\Development\\TinecmaToolcmd.exe");
     }
 
     if(!devLocation)
@@ -748,7 +773,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
         renderdocPath[idx] = 0;
 
-        wcscat_s(renderdocPath, L"\\Win32\\Release\\renderdoccmd.exe");
+        wcscat_s(renderdocPath, L"\\Win32\\Release\\TinecmaToolcmd.exe");
       }
     }
 
@@ -763,7 +788,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
         *slash = 0;
 
       // append path
-      wcscat_s(renderdocPath, L"\\x86\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\x86\\TinecmaToolcmd.exe");
     }
 #else
     // if it looks like we're in the development environment, look for the alternate bitness in the
@@ -775,7 +800,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
       renderdocPath[idx] = 0;
 
-      wcscat_s(renderdocPath, L"\\x64\\Development\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\x64\\Development\\TinecmaToolcmd.exe");
     }
 
     if(!devLocation)
@@ -788,7 +813,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
 
         renderdocPath[idx] = 0;
 
-        wcscat_s(renderdocPath, L"\\x64\\Release\\renderdoccmd.exe");
+        wcscat_s(renderdocPath, L"\\x64\\Release\\TinecmaToolcmd.exe");
       }
     }
 
@@ -808,7 +833,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
         *slash = 0;
 
       // append path
-      wcscat_s(renderdocPath, L"\\renderdoccmd.exe");
+      wcscat_s(renderdocPath, L"\\TinecmaToolcmd.exe");
     }
 #endif
 
@@ -931,7 +956,7 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
       SET_ERROR_RESULT(
           result, ResultCode::InternalError,
           "Can't run 32-bit renderdoccmd to capture 32-bit program."
-          "If this is a locally built RenderDoc you must build both 32-bit and 64-bit versions.");
+          "If this is a locally built tool you must build both 32-bit and 64-bit versions.");
 #endif
       CloseHandle(hProcess);
       return {result, 0};
@@ -970,80 +995,102 @@ rdcpair<RDResult, uint32_t> Process::InjectIntoProcess(uint32_t pid,
     return {ResultCode::Succeeded, (uint32_t)exitCode};
   }
 
-  InjectDLL(hProcess, renderdocPath);
+  HMODULE remoteModule = InjectDLL(hProcess, renderdocPath);
 
   const char *rdoc_dll = STRINGIZE(RDOC_BASE_NAME);
 
   uintptr_t loc = FindRemoteDLL(pid, STRINGIZE(RDOC_BASE_NAME) ".dll");
 
+  CloseHandle(hProcess);
+  hProcess = NULL;
+
   rdcpair<RDResult, uint32_t> result = {ResultCode::Succeeded, 0};
 
-  if(loc == 0)
+  if(remoteModule == NULL)
   {
-    const char *largeAddrMsg =
-#if ENABLED(RDOC_X64)
-        ", and is not built with /LARGEADDRESSAWARE:NO";
-#else
-        "";
-#endif
-
     SET_ERROR_RESULT(
         result.first, ResultCode::InjectionFailed,
-        "Failed to inject %s.dll into process. Check that the process did not crash or exit "
-        "early in initialisation, e.g. if the working directory is incorrectly set.\n"
-        "Otherwise ensure the program does not have significant "
-        "code that will run on global constructors/thread start and crash%s",
-        rdoc_dll, largeAddrMsg);
+        "Remote LoadLibraryW failed for %s.dll - the DLL never loaded into process %u. This is "
+        "a real load failure (blocked, protected target, or missing dependency), not a "
+        "visibility problem. See the log for the failing step.",
+        rdoc_dll, pid);
+  }
+  else if(loc == 0)
+  {
+    // LoadLibraryW handed back a handle so the DLL is inside the process, but the module list
+    // cannot be enumerated - protected processes refuse TH32CS_SNAPMODULE. Without the base
+    // address none of the INTERNAL_* setters can be called, which means Core::Initialise never
+    // runs: no hooks, no log, an inert DLL. Reporting success here would be a lie.
+    SET_ERROR_RESULT(
+        result.first, ResultCode::InjectionFailed,
+        "Loaded %s.dll into process %u but could not resolve its base address (module "
+        "enumeration denied by a protected process). The INTERNAL_* configuration could not be "
+        "applied, so the DLL is resident but inert - no hooks are installed.",
+        rdoc_dll, pid);
   }
   else
   {
-    // safe to cast away the const as we know these functions don't modify the parameters
+    hProcess =
+        OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                        PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE,
+                    FALSE, pid);
 
-    if(!capturefile.empty())
-      InjectFunctionCall(hProcess, loc, "INTERNAL_SetCaptureFile", (void *)capturefile.c_str(),
-                         capturefile.size() + 1);
-
-    rdcstr debugLogfile = RDCGETLOGFILE();
-
-    InjectFunctionCall(hProcess, loc, "INTERNAL_SetDebugLogFile", (void *)debugLogfile.c_str(),
-                       debugLogfile.size() + 1);
-
-    InjectFunctionCall(hProcess, loc, "INTERNAL_SetCaptureOptions", (CaptureOptions *)&opts,
-                       sizeof(CaptureOptions));
-
-    InjectFunctionCall(hProcess, loc, "INTERNAL_GetTargetControlIdent", &result.second,
-                       sizeof(result.second));
-
-    if(!env.empty())
+    if(!hProcess)
     {
-      for(const EnvironmentModification &e : env)
+      SET_ERROR_RESULT(result.first, ResultCode::InjectionFailed,
+                       "Couldn't reopen process %u after injection (err %u).", pid, GetLastError());
+    }
+    else
+    {
+      // safe to cast away the const as we know these functions don't modify the parameters
+
+      if(!capturefile.empty())
+        InjectFunctionCall(hProcess, loc, "INTERNAL_SetCaptureFile", (void *)capturefile.c_str(),
+                           capturefile.size() + 1);
+
+      rdcstr debugLogfile = RDCGETLOGFILE();
+
+      InjectFunctionCall(hProcess, loc, "INTERNAL_SetDebugLogFile", (void *)debugLogfile.c_str(),
+                         debugLogfile.size() + 1);
+
+      InjectFunctionCall(hProcess, loc, "INTERNAL_SetCaptureOptions", (CaptureOptions *)&opts,
+                         sizeof(CaptureOptions));
+
+      InjectFunctionCall(hProcess, loc, "INTERNAL_GetTargetControlIdent", &result.second,
+                         sizeof(result.second));
+
+      if(!env.empty())
       {
-        rdcstr name = e.name.trimmed();
-        rdcstr value = e.value;
-        EnvMod mod = e.mod;
-        EnvSep sep = e.sep;
+        for(const EnvironmentModification &e : env)
+        {
+          rdcstr name = e.name.trimmed();
+          rdcstr value = e.value;
+          EnvMod mod = e.mod;
+          EnvSep sep = e.sep;
 
-        if(name == "")
-          break;
+          if(name == "")
+            break;
 
-        InjectFunctionCall(hProcess, loc, "INTERNAL_EnvModName", (void *)name.c_str(),
-                           name.size() + 1);
-        InjectFunctionCall(hProcess, loc, "INTERNAL_EnvModValue", (void *)value.c_str(),
-                           value.size() + 1);
-        InjectFunctionCall(hProcess, loc, "INTERNAL_EnvSep", &sep, sizeof(sep));
-        InjectFunctionCall(hProcess, loc, "INTERNAL_EnvMod", &mod, sizeof(mod));
+          InjectFunctionCall(hProcess, loc, "INTERNAL_EnvModName", (void *)name.c_str(),
+                             name.size() + 1);
+          InjectFunctionCall(hProcess, loc, "INTERNAL_EnvModValue", (void *)value.c_str(),
+                             value.size() + 1);
+          InjectFunctionCall(hProcess, loc, "INTERNAL_EnvSep", &sep, sizeof(sep));
+          InjectFunctionCall(hProcess, loc, "INTERNAL_EnvMod", &mod, sizeof(mod));
+        }
+
+        // parameter is unused
+        void *dummy = NULL;
+        InjectFunctionCall(hProcess, loc, "INTERNAL_ApplyEnvMods", &dummy, sizeof(dummy));
       }
-
-      // parameter is unused
-      void *dummy = NULL;
-      InjectFunctionCall(hProcess, loc, "INTERNAL_ApplyEnvMods", &dummy, sizeof(dummy));
     }
   }
 
-  if(waitForExit)
+  if(waitForExit && hProcess)
     WaitForSingleObject(hProcess, INFINITE);
 
-  CloseHandle(hProcess);
+  if(hProcess)
+    CloseHandle(hProcess);
 
   return result;
 }
@@ -1157,7 +1204,7 @@ rdcpair<RDResult, uint32_t> Process::LaunchAndInjectIntoProcess(
     RDResult result;
     SET_ERROR_RESULT(
         result, ResultCode::InjectionFailed,
-        "For safety reasons RenderDoc does not support capturing executables with a "
+        "For safety reasons this tool does not support capturing executables with a "
         "reserved system filename such as '%s'. Please rename your executable to capture.",
         get_basename(app).c_str());
     return {result, 0};
@@ -1230,7 +1277,7 @@ static RDResult HandleRegError(HKEY keyNative, HKEY keyWow32, LSTATUS ret, const
 
   RETURN_ERROR_RESULT(ResultCode::InjectionFailed,
                       "Error updating registry to enable global hook.\n"
-                      "Check that RenderDoc is correctly running as administrator.");
+                      "Check that the tool is correctly running as administrator.");
 }
 
 #define REG_CHECK(msg)                                    \
@@ -1256,8 +1303,8 @@ RDResult BackupAndChangeRegistry(GlobalHookData &hookdata, const rdcstr &shimpat
   {
     RETURN_ERROR_RESULT(
         ResultCode::FileIOFailed,
-        "RenderDoc is installed on a volume or system that has short paths disabled.\n"
-        "For the global hook, short paths must be enabled where RenderDoc is installed.");
+        "The tool is installed on a volume or system that has short paths disabled.\n"
+        "For the global hook, short paths must be enabled where the tool is installed.");
   }
 
   if(!shimpathWow32.empty())
@@ -1269,8 +1316,8 @@ RDResult BackupAndChangeRegistry(GlobalHookData &hookdata, const rdcstr &shimpat
     {
       RETURN_ERROR_RESULT(
           ResultCode::FileIOFailed,
-          "RenderDoc is installed on a volume or system that has short paths disabled.\n"
-          "For the global hook, short paths must be enabled where RenderDoc is installed.");
+          "The tool is installed on a volume or system that has short paths disabled.\n"
+          "For the global hook, short paths must be enabled where the tool is installed.");
     }
   }
 
@@ -1388,7 +1435,7 @@ RDResult BackupAndChangeRegistry(GlobalHookData &hookdata, const rdcstr &shimpat
   // write it to disk but don't fail if we can't, just print it to the log and keep going.
   wchar_t reg_backup[MAX_PATH];
   GetTempPathW(MAX_PATH, reg_backup);
-  wcscat_s(reg_backup, L"RenderDoc_RestoreGlobalHook.reg");
+  wcscat_s(reg_backup, L"TinecmaTool_RestoreGlobalHook.reg");
 
   FILE *f = NULL;
   _wfopen_s(&f, reg_backup, L"w");
@@ -1507,7 +1554,7 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
   renderdocPath = get_dirname(renderdocPath);
 
   // the native renderdoccmd.exe is always next to the dll. Wow32 will be somewhere else
-  rdcstr cmdpathNative = renderdocPath + "\\renderdoccmd.exe";
+  rdcstr cmdpathNative = renderdocPath + "\\TinecmaToolcmd.exe";
   rdcstr cmdpathWow32;
 
   rdcstr shimpathNative = renderdocPath;
@@ -1516,7 +1563,7 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
 #if ENABLED(RDOC_X64)
 
   // native shim is just renderdocshim64.dll
-  shimpathNative = renderdocPath + "\\renderdocshim64.dll";
+  shimpathNative = renderdocPath + "\\TinecmaToolshim64.dll";
 
   // if it looks like we're in the development environment, look for the alternate bitness in the
   // corresponding folder
@@ -1525,8 +1572,8 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
   {
     renderdocPath.erase(devLocation, ~0U);
 
-    shimpathWow32 = renderdocPath + "\\Win32\\Development\\renderdocshim32.dll";
-    cmdpathWow32 = renderdocPath + "\\Win32\\Development\\renderdoccmd.exe";
+    shimpathWow32 = renderdocPath + "\\Win32\\Development\\TinecmaToolshim32.dll";
+    cmdpathWow32 = renderdocPath + "\\Win32\\Development\\TinecmaToolcmd.exe";
   }
   else
   {
@@ -1536,22 +1583,22 @@ RDResult Process::StartGlobalHook(const rdcstr &pathmatch, const rdcstr &capture
     {
       renderdocPath.erase(devLocation, ~0U);
 
-      shimpathWow32 = renderdocPath + "\\Win32\\Release\\renderdocshim32.dll";
-      cmdpathWow32 = renderdocPath + "\\Win32\\Release\\renderdoccmd.exe";
+      shimpathWow32 = renderdocPath + "\\Win32\\Release\\TinecmaToolshim32.dll";
+      cmdpathWow32 = renderdocPath + "\\Win32\\Release\\TinecmaToolcmd.exe";
     }
   }
 
   // if we're not in the dev environment, assume it's under a x86\ subfolder
   if(devLocation < 0)
   {
-    shimpathWow32 = renderdocPath + "\\x86\\renderdocshim32.dll";
-    cmdpathWow32 = renderdocPath + "\\x86\\renderdoccmd.exe";
+    shimpathWow32 = renderdocPath + "\\x86\\TinecmaToolshim32.dll";
+    cmdpathWow32 = renderdocPath + "\\x86\\TinecmaToolcmd.exe";
   }
 
 #else
 
   // nothing fancy to do here for 32-bit, just point the shim next to our dll.
-  shimpathNative = renderdocPath + "\\renderdocshim32.dll";
+  shimpathNative = renderdocPath + "\\TinecmaToolshim32.dll";
 
 #endif
 

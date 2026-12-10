@@ -504,7 +504,7 @@ def build_finished(app, exception):
 
     print("All python objects are linked in the documentation.")
 
-from sphinx.ext import autodoc 
+from sphinx.ext import autodoc
 from typing import Any
 
 class MethodDocumenter(autodoc.MethodDocumenter):

@@ -64,7 +64,7 @@ We can also inspect the reflection if available to see the names and types of th
     If you want to decode and find the contents of variables in a constant block it may be helpful to use the :meth:`~renderdoc.ReplayController.GetCBufferVariableContents` function which will handle the details of interpreting these variables into a given structure with all values available in-line.
 
     This also handles the case where the constant block is not sourced from a buffer and its contents are not available directly.
-    
+
 .. highlight:: python
 .. code:: python
 
@@ -100,7 +100,7 @@ Similarly to the constant blocks above, you can query which read-only resources 
 Most useful data is stored in the descriptor itself not in shader reflection, but in the binding you can the expected resource type (:data:`~renderdoc.ShaderResource.textureType`) and format (:data:`~renderdoc.ShaderResource.variableType`) which APIs typically require to match the descriptor.
 
 For some APIs you may find a resource type that is a combined image and sampler. In this case you will not see a sampler binding at all, and the texture itself will have marked that it contains an embedded/combined sampler (:data:`~renderdoc.ShaderResource.hasSampler`).
-    
+
 .. highlight:: python
 .. code:: python
 

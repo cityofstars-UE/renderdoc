@@ -28,6 +28,7 @@
 #include <QMutexLocker>
 #include <QStandardPaths>
 #include "Code/QRDUtils.h"
+#include "Code/ScintillaSyntax.h"
 #include "Styles/StyleData.h"
 #include "QRDInterface.h"
 
@@ -146,6 +147,10 @@ bool PersistentConfig::Deserialize(const rdcstr &filename)
       return false;
 
     applyValues(values);
+
+    // Profiles written before the preview FOV setting stored the old near-plane default.
+    if(!values.contains(QStringLiteral("MeshViewer_CameraFov")) && MeshViewer_CameraNear == 0.1f)
+      MeshViewer_CameraNear = 0.0001f;
 
     return true;
   }
@@ -450,6 +455,8 @@ bool PersistentConfig::SetStyle()
       QStyle *style = StyleData::availStyles[i].creator();
       Formatter::setPalette(style->standardPalette());
       QApplication::setStyle(style);
+      SetupFormatting();
+      RefreshSyntaxEditors();
       return true;
     }
   }

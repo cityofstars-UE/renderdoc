@@ -1,4 +1,4 @@
-/******************************************************************************
+﻿/******************************************************************************
  * The MIT License (MIT)
  *
  * Copyright (c) 2016-2026 Baldur Karlsson
@@ -25,6 +25,7 @@
 #include "d3d12_hooks.h"
 #include "driver/dxgi/dxgi_wrapped.h"
 #include "hooks/hooks.h"
+#include "os/win32/graphics_diagnostics.h"
 #include "serialise/serialiser.h"
 #include "d3d12_command_queue.h"
 #include "d3d12_device.h"
@@ -442,6 +443,7 @@ public:
                                                  D3D_FEATURE_LEVEL FeatureLevel, REFIID riid,
                                                  _COM_Outptr_opt_ void **ppvDevice)
   {
+    LogGraphicsCreationCaller("ID3D12DeviceFactory::CreateDevice", GRAPHICS_DIAGNOSTICS_CALLER());
     if(RenderDoc::Inst().GetCaptureOptions().apiValidation)
     {
       D3D12DevConfiguration tmpConfig = {};
@@ -465,6 +467,10 @@ public:
         },
         &devConfig, adapter, FeatureLevel, riid, ppvDevice);
 
+    RDCLOG(
+        "Graphics device returned: api=ID3D12DeviceFactory::CreateDevice result=0x%08x "
+        "device=%p featureLevel=0x%x",
+        (uint32_t)ret, SUCCEEDED(ret) && ppvDevice ? *ppvDevice : NULL, (uint32_t)FeatureLevel);
     return ret;
   }
 };
@@ -552,9 +558,20 @@ class D3D12Hook : LibraryHook
 public:
   void RegisterHooks()
   {
-    RDCLOG("Registering D3D12 hooks");
-
     WrappedIDXGISwapChain4::RegisterD3DDeviceCallback(GetD3D12DeviceIfAlloc);
+
+    if(m_RecurseSlot == 0)
+    {
+      m_RecurseSlot = Threading::AllocateTLSSlot();
+      Threading::SetTLSValue(m_RecurseSlot, NULL);
+    }
+
+    if(g_SkipGraphicsDriverHooks)
+    {
+      RDCLOG("Skipping D3D12 IAT hooks (graphics IAT disabled in launcher host)");
+      return;
+    }
+    RDCLOG("Registering D3D12 hooks");
 
     // also require d3dcompiler_??.dll
     if(GetD3DCompiler() == NULL)
@@ -693,9 +710,18 @@ private:
   // re-entrancy detection (can happen in rare cases with e.g. fraps)
   uint64_t m_RecurseSlot = 0;
 
-  void EndRecurse() { Threading::SetTLSValue(m_RecurseSlot, NULL); }
+  void EndRecurse() {
+    if(m_RecurseSlot != 0)
+      Threading::SetTLSValue(m_RecurseSlot, NULL);
+  }
   bool CheckRecurse()
   {
+    if(m_RecurseSlot == 0)
+    {
+      m_RecurseSlot = Threading::AllocateTLSSlot();
+      Threading::SetTLSValue(m_RecurseSlot, NULL);
+    }
+
     if(Threading::GetTLSValue(m_RecurseSlot) == NULL)
     {
       Threading::SetTLSValue(m_RecurseSlot, (void *)1);
@@ -892,16 +918,21 @@ private:
     return ret;
   }
 
+public:
   static HRESULT WINAPI D3D12CreateDevice_hook(IUnknown *pAdapter,
                                                D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid,
                                                void **ppDevice)
   {
-    PFN_D3D12_CREATE_DEVICE createFunc = d3d12hooks.CreateDevice();
+    LogGraphicsCreationCaller("D3D12CreateDevice", GRAPHICS_DIAGNOSTICS_CALLER());
+    char sysPath[MAX_PATH];
+    GetSystemDirectoryA(sysPath, MAX_PATH);
+    strcat_s(sysPath, "\\d3d12.dll");
+    HMODULE sysD3D12 = LoadLibraryA(sysPath);
+    PFN_D3D12_CREATE_DEVICE createFunc = sysD3D12 ? (PFN_D3D12_CREATE_DEVICE)GetProcAddress(sysD3D12, "D3D12CreateDevice") : d3d12hooks.CreateDevice();
 
     if(!createFunc)
     {
       HMODULE d3d12 = GetModuleHandleA("d3d12.dll");
-
       if(d3d12)
         createFunc = (PFN_D3D12_CREATE_DEVICE)GetProcAddress(d3d12, "D3D12CreateDevice");
 
@@ -911,9 +942,16 @@ private:
         return E_UNEXPECTED;
       }
     }
-
-    return d3d12hooks.Create_Internal(createFunc, NULL, pAdapter, MinimumFeatureLevel, riid,
-                                      ppDevice);
+    HRESULT ret =
+        d3d12hooks.Create_Internal(createFunc, NULL, pAdapter, MinimumFeatureLevel, riid, ppDevice);
+    if(SUCCEEDED(ret) && ppDevice && *ppDevice && pAdapter)
+      HookNativeDXGIFactoriesForAdapter(pAdapter);
+    RDCLOG(
+        "Graphics device returned: api=D3D12CreateDevice result=0x%08x device=%p "
+        "adapter=%p featureLevel=0x%x",
+        (uint32_t)ret, SUCCEEDED(ret) && ppDevice ? *ppDevice : NULL, pAdapter,
+        (uint32_t)MinimumFeatureLevel);
+    return ret;
   }
 
   static HRESULT WINAPI D3D12EnableExperimentalFeatures_hook(UINT NumFeatures, const IID *pIIDs,
@@ -989,11 +1027,27 @@ private:
 
     HRESULT hr = GetWrappedInterface(realUnk, riid, ppvDebug);
 
+    if(SUCCEEDED(hr))
+    {
+      if(realUnk)
+        realUnk->Release();
+      return hr;
+    }
+
+    // The real call may hand back an interface we don't wrap (e.g. ID3D12SDKConfiguration1
+    // used by the Agility SDK). Swallowing a successful real result and returning
+    // E_NOINTERFACE makes the application think the interface doesn't exist, so pass the
+    // real pointer through and keep the reference that the real call already produced.
+    if(SUCCEEDED(real) && realUnk)
+    {
+      RDCWARN("Passing through unwrapped D3D12GetInterface result: %s (clsid %s)",
+              ToStr(riid).c_str(), ToStr(rclsid).c_str());
+      *ppvDebug = realUnk;
+      return real;
+    }
+
     if(realUnk)
       realUnk->Release();
-
-    if(SUCCEEDED(hr))
-      return hr;
 
     RDCWARN("Unknown UUID passed to D3D12GetInterface: %s (clsid %s). Real call %s succeed (%x).",
             ToStr(riid).c_str(), ToStr(rclsid).c_str(), SUCCEEDED(real) ? "did" : "did not", real);
@@ -1030,4 +1084,12 @@ HRESULT STDMETHODCALLTYPE WrappedID3D12DeviceFactory::GetConfigurationInterface(
           ToStr(iid).c_str(), SUCCEEDED(real) ? "did" : "did not", real);
 
   return E_NOINTERFACE;
+}
+
+
+extern "C" __declspec(dllexport) HRESULT WINAPI
+TINECMATOOL_D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
+                              REFIID riid, void **ppDevice)
+{
+  return D3D12Hook::D3D12CreateDevice_hook(pAdapter, MinimumFeatureLevel, riid, ppDevice);
 }

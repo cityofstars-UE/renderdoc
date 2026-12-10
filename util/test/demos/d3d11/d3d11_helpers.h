@@ -110,7 +110,6 @@ public:
   D3D11BufferCreator &SRV();
   D3D11BufferCreator &RTV();
   D3D11BufferCreator &UAV();
-  D3D11BufferCreator &Indirect();
 
   D3D11BufferCreator &Structured(UINT structStride);
   D3D11BufferCreator &ByteAddressed();
@@ -230,7 +229,7 @@ public:
     return *this;
   }
 
-  D3D11SamplerCreator &Comparison(D3D11_COMPARISON_FUNC comp)
+  D3D11SamplerCreator &Aniso(D3D11_COMPARISON_FUNC comp)
   {
     m_Desc.ComparisonFunc = comp;
     return *this;

@@ -1,5 +1,3 @@
-from typing import Callable, Optional
-
 import renderdoc as rd
 import rdtest
 
@@ -12,7 +10,7 @@ class VK_Annotations(rdtest.Annotations):
         super().check_resource_annotations()
         super().check_command_annotations(True)
 
-        annot: Callable[[str], Optional[rd.SDObject]] = lambda x: annots.FindChildByKeyPath(x)
+        annot = lambda x: annots.FindChildByKeyPath(x)
 
         # Check annotations attached to indirect draws
         draw_indirect_count = self.find_action("DrawIndirectCount")
@@ -51,7 +49,7 @@ class VK_Annotations(rdtest.Annotations):
             annots = action.events[-1].annotations
             self.check_eq(annot("loose.int").type.basetype, rd.SDBasic.SignedInteger)
             self.check_eq(annot("loose.int").AsInt(), 2)
-            assert annot("new.value") is None
+            self.check(annot("new.value") is None)
 
         # Check loose event annotation in an empty command buffer
         with rdtest.log.auto_section('Empty Command Buffer'):

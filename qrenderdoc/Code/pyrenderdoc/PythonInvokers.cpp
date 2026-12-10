@@ -170,14 +170,6 @@ struct MiniQtInvoker : UIThreadInvoker<IMiniQtHelper>
   {
     InvokeVoidFunction(&IMiniQtHelper::InsertWidget, parent, index, child);
   }
-  void SetLayoutSpacing(QWidget *layout, int spacing)
-  {
-    InvokeVoidFunction(&IMiniQtHelper::SetLayoutSpacing, layout, spacing);
-  }
-  void SetLayoutMargins(QWidget *layout, int horizontal, int vertical)
-  {
-    InvokeVoidFunction(&IMiniQtHelper::SetLayoutMargins, layout, horizontal, vertical);
-  }
 
   // widget manipulation
 
@@ -448,112 +440,11 @@ struct ExtensionInvoker : UIThreadInvoker<IExtensionManager>
   }
 };
 
-struct ReplayOutputInvoker : IReplayOutput
-{
-  ReplayOutputInvoker(ICaptureContext &ctx, IReplayOutput *out) : m_Ctx(ctx), m_Output(out) {}
-  virtual ~ReplayOutputInvoker() {}
-  ICaptureContext &m_Ctx;
-  IReplayOutput *m_Output;
-
-  template <typename F, typename... paramTypes>
-  void InvokeVoidFunction(F ptr, paramTypes... params)
-  {
-    void *ctx = PythonContext::PausePythonThreading();
-    m_Ctx.Replay().BlockInvoke(
-        [this, ptr, params...](IReplayController *) { (m_Output->*ptr)(params...); });
-    PythonContext::ResumePythonThreading(ctx);
-  }
-
-  template <typename R, typename F, typename... paramTypes>
-  R InvokeRetFunction(F ptr, paramTypes... params)
-  {
-    R ret = R();
-    void *ctx = PythonContext::PausePythonThreading();
-    m_Ctx.Replay().BlockInvoke(
-        [&ret, this, ptr, params...](IReplayController *) { ret = (m_Output->*ptr)(params...); });
-    PythonContext::ResumePythonThreading(ctx);
-    return ret;
-  }
-
-  virtual void Shutdown()
-  {
-    InvokeVoidFunction(&IReplayOutput::Shutdown);
-    delete this;
-  }
-
-  virtual void SetTextureDisplay(const TextureDisplay &config)
-  {
-    return InvokeVoidFunction(&IReplayOutput::SetTextureDisplay, config);
-  }
-
-  virtual void SetMeshDisplay(const MeshDisplay &config)
-  {
-    return InvokeVoidFunction(&IReplayOutput::SetMeshDisplay, config);
-  }
-
-  virtual bytebuf ReadbackOutputTexture()
-  {
-    return InvokeRetFunction<bytebuf>(&IReplayOutput::ReadbackOutputTexture);
-  }
-
-  virtual rdcpair<int32_t, int32_t> GetDimensions()
-  {
-    return InvokeRetFunction<rdcpair<int32_t, int32_t>>(&IReplayOutput::GetDimensions);
-  }
-
-  virtual void ClearThumbnails() { return InvokeVoidFunction(&IReplayOutput::ClearThumbnails); }
-
-  virtual ResultDetails AddThumbnail(WindowingData window, ResourceId textureId,
-                                     const Subresource &sub, CompType typeCast)
-  {
-    return InvokeRetFunction<ResultDetails>(&IReplayOutput::AddThumbnail, window, textureId, sub,
-                                            typeCast);
-  }
-
-  virtual bytebuf DrawThumbnail(int32_t width, int32_t height, ResourceId textureId,
-                                const Subresource &sub, CompType typeCast)
-  {
-    return InvokeRetFunction<bytebuf>(&IReplayOutput::DrawThumbnail, width, height, textureId, sub,
-                                      typeCast);
-  }
-
-  virtual void Display() { return InvokeVoidFunction(&IReplayOutput::Display); }
-
-  virtual ResultDetails SetPixelContext(WindowingData window)
-  {
-    return InvokeRetFunction<ResultDetails>(&IReplayOutput::SetPixelContext, window);
-  }
-
-  virtual void SetPixelContextLocation(uint32_t x, uint32_t y)
-  {
-    return InvokeVoidFunction(&IReplayOutput::SetPixelContextLocation, x, y);
-  }
-
-  virtual void DisablePixelContext()
-  {
-    return InvokeVoidFunction(&IReplayOutput::DisablePixelContext);
-  }
-
-  virtual ResourceId GetCustomShaderTexID()
-  {
-    return InvokeRetFunction<ResourceId>(&IReplayOutput::GetCustomShaderTexID);
-  }
-
-  virtual ResourceId GetDebugOverlayTexID()
-  {
-    return InvokeRetFunction<ResourceId>(&IReplayOutput::GetDebugOverlayTexID);
-  }
-
-  virtual rdcpair<uint32_t, uint32_t> PickVertex(uint32_t x, uint32_t y)
-  {
-    return InvokeRetFunction<rdcpair<uint32_t, uint32_t>>(&IReplayOutput::PickVertex, x, y);
-  }
-};
-
 struct ReplayControllerInvoker : IReplayController
 {
   ReplayControllerInvoker(ICaptureContext &ctx) : m_Ctx(ctx) {}
   virtual ~ReplayControllerInvoker() {}
+  PythonShell *m_Shell;
   ICaptureContext &m_Ctx;
 
   template <typename F, typename... paramTypes>
@@ -599,9 +490,7 @@ struct ReplayControllerInvoker : IReplayController
 
   IReplayOutput *CreateOutput(WindowingData window, ReplayOutputType type)
   {
-    IReplayOutput *out =
-        InvokeRetFunction<IReplayOutput *>(&IReplayController::CreateOutput, window, type);
-    return new ReplayOutputInvoker(m_Ctx, out);
+    return InvokeRetFunction<IReplayOutput *>(&IReplayController::CreateOutput, window, type);
   }
 
   void Shutdown()
@@ -644,6 +533,11 @@ struct ReplayControllerInvoker : IReplayController
     }
 
     m_Ctx.SetEventID({}, eventId, eventId, force);
+  }
+
+  void SetSelectedEventID(uint32_t selectedEventId)
+  {
+    InvokeVoidFunction(&IReplayController::SetSelectedEventID, selectedEventId);
   }
 
   const D3D11Pipe::State *GetD3D11PipelineState()
@@ -946,197 +840,180 @@ struct ReplayControllerInvoker : IReplayController
   {
     return InvokeRetFunction<bytebuf>(&IReplayController::GetTextureData, tex, sub);
   }
-};
 
-struct CaptureAccessInvoker : ICaptureAccess
-{
-  CaptureAccessInvoker(ICaptureContext &ctx) : m_Ctx(ctx), m_Replay(m_Ctx.Replay()) {}
-  virtual ~CaptureAccessInvoker() {}
-  ICaptureContext &m_Ctx;
-  IReplayManager &m_Replay;
-
-  template <typename R, typename F, typename... paramTypes>
-  R InvokeRetFunction(F ptr, paramTypes... params)
+  uint32_t GetCurrentEventID() override
   {
-    R ret = R();
+    return InvokeRetFunction<uint32_t>(&IReplayController::GetCurrentEventID);
+  }
 
-    if(!m_Replay.GetCaptureAccess())
-      return ret;
+  void ConfigureReplayCheckpoints(bool enabled, uint64_t byteBudget, uint32_t maxCheckpoints) override
+  {
+    InvokeVoidFunction(&IReplayController::ConfigureReplayCheckpoints, enabled, byteBudget,
+                       maxCheckpoints);
+  }
 
+  rdcstr GetReplayCheckpointStatus() override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::GetReplayCheckpointStatus);
+  }
+
+  rdcstr RunIdleCheckpointMaintenance(uint32_t expectedEventId, uint64_t expectedMutationGeneration,
+                                      uint64_t expectedBufferGeneration) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::RunIdleCheckpointMaintenance,
+                                     expectedEventId, expectedMutationGeneration,
+                                     expectedBufferGeneration);
+  }
+
+  rdcstr SetEventShaderOverride(uint32_t eventId, ShaderStage stage, ResourceId expectedOriginal,
+                                ResourceId replacement, uint32_t outputTarget,
+                                bool independentFloatOutput) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::SetEventShaderOverride, eventId, stage,
+                                     expectedOriginal, replacement, outputTarget,
+                                     independentFloatOutput);
+  }
+
+  EventShaderOverrideState GetEventShaderOverride(uint32_t eventId, ShaderStage stage) override
+  {
+    return InvokeRetFunction<EventShaderOverrideState>(&IReplayController::GetEventShaderOverride,
+                                                       eventId, stage);
+  }
+
+  TextureDescription GetEventShaderPreviewTexture(uint32_t eventId, ShaderStage stage) override
+  {
+    return InvokeRetFunction<TextureDescription>(&IReplayController::GetEventShaderPreviewTexture,
+                                                 eventId, stage);
+  }
+
+  void ClearEventShaderOverride(uint32_t eventId, ShaderStage stage) override
+  {
+    InvokeVoidFunction(&IReplayController::ClearEventShaderOverride, eventId, stage);
+  }
+
+  void ClearEventShaderOverrides() override
+  {
+    InvokeVoidFunction(&IReplayController::ClearEventShaderOverrides);
+  }
+
+  rdcstr SetEventCBufferOverride(uint32_t eventId, ShaderStage stage, uint32_t slot,
+                                 ResourceId expectedShader, ResourceId expectedBuffer,
+                                 uint64_t expectedByteOffset, uint64_t expectedByteSize,
+                                 bytebuf data, uint32_t registerSpace) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::SetEventCBufferOverride, eventId, stage,
+                                     slot, expectedShader, expectedBuffer, expectedByteOffset,
+                                     expectedByteSize, data, registerSpace);
+  }
+
+  void ClearEventCBufferOverride(uint32_t eventId, ShaderStage stage, uint32_t slot,
+                                 uint32_t registerSpace) override
+  {
+    InvokeVoidFunction(&IReplayController::ClearEventCBufferOverride, eventId, stage, slot,
+                       registerSpace);
+  }
+
+  void ClearEventCBufferOverrides() override
+  {
+    InvokeVoidFunction(&IReplayController::ClearEventCBufferOverrides);
+  }
+
+  rdcstr SetSharedBufferPatch(ResourceId buffer, uint64_t byteOffset, bytebuf data) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::SetSharedBufferPatch, buffer, byteOffset,
+                                     data);
+  }
+
+  rdcstr ClearSharedBufferPatch(ResourceId buffer, uint64_t byteOffset, uint64_t byteLength) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::ClearSharedBufferPatch, buffer, byteOffset,
+                                     byteLength);
+  }
+
+  rdcstr ResetSharedBufferRange(ResourceId buffer, uint64_t byteOffset, uint64_t byteLength) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::ResetSharedBufferRange, buffer, byteOffset,
+                                     byteLength);
+  }
+
+  rdcstr ClearSharedBufferPatches() override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::ClearSharedBufferPatches);
+  }
+
+  uint64_t GetSharedBufferPatchGeneration() override
+  {
+    return InvokeRetFunction<uint64_t>(&IReplayController::GetSharedBufferPatchGeneration);
+  }
+
+  rdcstr ReplaceTargetShaderChecked(ResourceId original, ResourceId replacement) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::ReplaceTargetShaderChecked, original,
+                                     replacement);
+  }
+
+  ResourceId GetTargetShaderReplacement(ResourceId original) override
+  {
+    return InvokeRetFunction<ResourceId>(&IReplayController::GetTargetShaderReplacement, original);
+  }
+
+  rdcstr RemoveTargetShaderReplacementChecked(ResourceId id) override
+  {
+    return InvokeRetFunction<rdcstr>(&IReplayController::RemoveTargetShaderReplacementChecked, id);
+  }
+
+  void ReplayFrameEventForAnalysis(uint32_t eventId) override
+  {
+    InvokeVoidFunction(&IReplayController::ReplayFrameEventForAnalysis, eventId);
+  }
+
+  void RestoreFrameEventAfterAnalysis() override
+  {
+    InvokeVoidFunction(&IReplayController::RestoreFrameEventAfterAnalysis);
+  }
+
+  uint64_t GetShaderReplacementGeneration(uint32_t eventId) override
+  {
+    return InvokeRetFunction<uint64_t>(&IReplayController::GetShaderReplacementGeneration, eventId);
+  }
+
+  bool ResolveEventTextureSnapshot(uint32_t eventId, const TextureDisplay &source,
+                                   TextureDisplay &snapshot) override
+  {
+    bool resolved = false;
     void *ctx = PythonContext::PausePythonThreading();
-
-    auto callback = [&ret, ptr, params...](ICaptureAccess *access) {
-      ret = (access->*ptr)(params...);
-    };
-
-    // ensure we either call on replay thread (if needed) or UI thread. Capture access isn't thread
-    // safe so we don't want it to race otherwise
-    if(m_Replay.CurrentRemote().IsConnected())
-      m_Replay.BlockInvoke(
-          [this, &callback](IReplayController *) { callback(m_Replay.GetCaptureAccess()); });
-    else
-      GUIInvoke::blockcall(m_Ctx.GetMainWindow()->Widget(),
-                           [this, callback]() { callback(m_Replay.GetCaptureAccess()); });
-
+    m_Ctx.Replay().BlockInvoke([&](IReplayController *replay) {
+      resolved = replay->ResolveEventTextureSnapshot(eventId, source, snapshot);
+    });
     PythonContext::ResumePythonThreading(ctx);
-    return ret;
+    return resolved;
   }
 
-  rdcarray<GPUDevice> GetAvailableGPUs()
+  void ScrubFrameEvent(uint32_t eventId) override
   {
-    return InvokeRetFunction<rdcarray<GPUDevice>>(&ICaptureAccess::GetAvailableGPUs);
+    InvokeVoidFunction(&IReplayController::ScrubFrameEvent, eventId);
   }
 
-  int32_t GetSectionCount() { return InvokeRetFunction<int32_t>(&ICaptureAccess::GetSectionCount); }
-
-  int32_t FindSectionByName(const rdcstr &name)
+  void CommitScrubFrameEvent(uint32_t eventId) override
   {
-    return InvokeRetFunction<int32_t>(&ICaptureAccess::FindSectionByName, name);
+    InvokeVoidFunction(&IReplayController::CommitScrubFrameEvent, eventId);
   }
 
-  int32_t FindSectionByType(SectionType type)
+  ShaderPairComparison ComparePixelShaderPair(uint32_t eventId, ResourceId expectedOriginal,
+                                              ResourceId baseline, ResourceId candidate) override
   {
-    return InvokeRetFunction<int32_t>(&ICaptureAccess::FindSectionByType, type);
+    return InvokeRetFunction<ShaderPairComparison>(&IReplayController::ComparePixelShaderPair,
+                                                   eventId, expectedOriginal, baseline, candidate);
   }
 
-  SectionProperties GetSectionProperties(int32_t index)
+  uint64_t BeginShaderReplacementBatch() override
   {
-    return InvokeRetFunction<SectionProperties>(&ICaptureAccess::GetSectionProperties, index);
+    return InvokeRetFunction<uint64_t>(&IReplayController::BeginShaderReplacementBatch);
   }
 
-  bytebuf GetSectionContents(int32_t index)
+  bool EndShaderReplacementBatch(uint64_t token) override
   {
-    return InvokeRetFunction<bytebuf>(&ICaptureAccess::GetSectionContents, index);
-  }
-
-  ResultDetails WriteSection(const SectionProperties &props, const bytebuf &contents)
-  {
-    return InvokeRetFunction<ResultDetails>(&ICaptureAccess::WriteSection, props, contents);
-  }
-
-  bool HasCallstacks() { return InvokeRetFunction<bool>(&ICaptureAccess::HasCallstacks); }
-
-  ResultDetails InitResolver(bool interactive, RENDERDOC_ProgressCallback progress = NULL)
-  {
-    return InvokeRetFunction<ResultDetails>(&ICaptureAccess::InitResolver, interactive, progress);
-  }
-
-  rdcarray<rdcstr> GetResolve(const rdcarray<uint64_t> &callstack)
-  {
-    return InvokeRetFunction<rdcarray<rdcstr>>(&ICaptureAccess::GetResolve, callstack);
-  }
-
-  rdcstr DriverName() { return InvokeRetFunction<rdcstr>(&ICaptureAccess::DriverName); }
-
-  ResultDetails EmbedDependenciesIntoCapture()
-  {
-    return InvokeRetFunction<ResultDetails>(&ICaptureAccess::EmbedDependenciesIntoCapture);
-  }
-
-  ResultDetails RemoveDependenciesFromCapture()
-  {
-    return InvokeRetFunction<ResultDetails>(&ICaptureAccess::RemoveDependenciesFromCapture);
-  }
-
-  bool HasEmbeddedDependencies()
-  {
-    return InvokeRetFunction<bool>(&ICaptureAccess::HasEmbeddedDependencies);
-  }
-
-  bool HasPendingDependencies()
-  {
-    return InvokeRetFunction<bool>(&ICaptureAccess::HasPendingDependencies);
-  }
-
-  rdcarray<rdcstr> GetPendingDependenciesNicknames()
-  {
-    return InvokeRetFunction<rdcarray<rdcstr>>(&ICaptureAccess::GetPendingDependenciesNicknames);
-  }
-};
-
-// annoyingly we only need this to be able to return the capture access invoker
-struct ReplayInvoker : IReplayManager
-{
-  CaptureAccessInvoker m_Access;
-
-  IReplayManager &m_Replay;
-
-  ReplayInvoker(ICaptureContext &ctx) : m_Access(ctx), m_Replay(ctx.Replay()) {}
-  virtual ~ReplayInvoker() {}
-
-  void DeleteCapture(const rdcstr &capturefile, bool local)
-  {
-    return m_Replay.DeleteCapture(capturefile, local);
-  }
-
-  ResultDetails ConnectToRemoteServer(RemoteHost host)
-  {
-    return m_Replay.ConnectToRemoteServer(host);
-  }
-
-  void DisconnectFromRemoteServer() { return m_Replay.DisconnectFromRemoteServer(); }
-
-  void ShutdownServer() { return m_Replay.ShutdownServer(); }
-
-  void PingRemote() { return m_Replay.PingRemote(); }
-
-  void CancelReplayLoop() { return m_Replay.CancelReplayLoop(); }
-
-  RemoteHost CurrentRemote() { return m_Replay.CurrentRemote(); }
-
-  ICaptureAccess *GetCaptureAccess()
-  {
-    if(m_Replay.GetCaptureAccess())
-      return &m_Access;
-
-    return NULL;
-  }
-
-  ICaptureFile *GetCaptureFile() { return m_Replay.GetCaptureFile(); }
-
-  ExecuteResult ExecuteAndInject(const rdcstr &exe, const rdcstr &workingDir, const rdcstr &cmdLine,
-                                 const rdcarray<EnvironmentModification> &env,
-                                 const rdcstr &capturefile, CaptureOptions opts)
-  {
-    return m_Replay.ExecuteAndInject(exe, workingDir, cmdLine, env, capturefile, opts);
-  }
-
-  rdcarray<rdcstr> GetRemoteSupport() { return m_Replay.GetRemoteSupport(); }
-
-  void GetHomeFolder(bool synchronous, DirectoryBrowseCallback callback)
-  {
-    return m_Replay.GetHomeFolder(synchronous, callback);
-  }
-
-  void ListFolder(const rdcstr &path, bool synchronous, DirectoryBrowseCallback callback)
-  {
-    return m_Replay.ListFolder(path, synchronous, callback);
-  }
-
-  rdcstr CopyCaptureToRemote(const rdcstr &localpath, QWidget *window)
-  {
-    return m_Replay.CopyCaptureToRemote(localpath, window);
-  }
-
-  void CopyCaptureFromRemote(const rdcstr &remotepath, const rdcstr &localpath, QWidget *window)
-  {
-    return m_Replay.CopyCaptureFromRemote(remotepath, localpath, window);
-  }
-
-  float GetCurrentProcessingTime() { return m_Replay.GetCurrentProcessingTime(); }
-
-  void AsyncInvoke(ReplayInvokeCallback method, rdcstr tag)
-  {
-    return m_Replay.AsyncInvoke(method, tag);
-  }
-
-  void BlockInvoke(ReplayInvokeCallback method) { return m_Replay.BlockInvoke(method); }
-
-  // won't be available to python but we implement this for compile time matching
-  bool AccessInvoke(std::function<void(ICaptureAccess *)> callback, bool blocking, bool forceReplay,
-                    rdcstr tag)
-  {
-    return m_Replay.AccessInvoke(callback, blocking, forceReplay, tag);
+    return InvokeRetFunction<bool>(&IReplayController::EndShaderReplacementBatch, token);
   }
 };
 
@@ -1336,6 +1213,28 @@ struct ITextureViewerInvoker : UIThreadInvoker<ITextureViewer>
   {
     return InvokeVoidFunction(&ITextureViewer::SetChannelVisibility, red, green, blue, alpha);
   }
+
+  uint64_t BeginTemporaryOutputFollow(uint32_t index) override
+  {
+    return InvokeRetFunction<uint64_t>(&ITextureViewer::BeginTemporaryOutputFollow, index);
+  }
+
+  bool UpdateTemporaryOutputFollow(uint64_t token, uint32_t index) override
+  {
+    return InvokeRetFunction<bool>(&ITextureViewer::UpdateTemporaryOutputFollow, token, index);
+  }
+
+  bool ShowTemporaryTexturePreview(uint64_t token, const TextureDescription &texture) override
+  {
+    return InvokeRetFunction<bool>(&ITextureViewer::ShowTemporaryTexturePreview, token, texture);
+  }
+
+  bool EndTemporaryOutputFollow(uint64_t token) override
+  {
+    return InvokeRetFunction<bool>(&ITextureViewer::EndTemporaryOutputFollow, token);
+  }
+
+  void SetFlipY(bool flipped) override { InvokeVoidFunction(&ITextureViewer::SetFlipY, flipped); }
 };
 
 struct IBufferViewerInvoker : UIThreadInvoker<IBufferViewer>
@@ -1645,7 +1544,6 @@ struct CaptureContextInvoker : public UIThreadInvoker<ICaptureContext>
 {
   ExtensionInvoker *m_Ext;
   ReplayControllerInvoker m_ReplayController;
-  ReplayInvoker m_Replay;
 
 #define WINDOW_INVOKER(iface)                              \
   iface##Invoker *m_invoker##iface = NULL;                 \
@@ -1676,8 +1574,7 @@ struct CaptureContextInvoker : public UIThreadInvoker<ICaptureContext>
   WINDOW_INVOKER(IPythonShell);
   WINDOW_INVOKER(IResourceInspector);
 
-  CaptureContextInvoker(ICaptureContext &ctx)
-      : UIThreadInvoker(ctx, ctx), m_ReplayController(ctx), m_Replay(ctx)
+  CaptureContextInvoker(ICaptureContext &ctx) : UIThreadInvoker(ctx, ctx), m_ReplayController(ctx)
   {
     m_Ext = new ExtensionInvoker(ctx, ctx.Extensions());
   }
@@ -1696,7 +1593,7 @@ struct CaptureContextInvoker : public UIThreadInvoker<ICaptureContext>
     return m_Obj.TempCaptureFilename(appname);
   }
   virtual IExtensionManager &Extensions() override { return *m_Ext; }
-  virtual IReplayManager &Replay() override { return m_Replay; }
+  virtual IReplayManager &Replay() override { return m_Obj.Replay(); }
   virtual bool IsCaptureLoaded() override { return m_Obj.IsCaptureLoaded(); }
   virtual bool IsCaptureLocal() override { return m_Obj.IsCaptureLocal(); }
   virtual bool IsCaptureTemporary() override { return m_Obj.IsCaptureTemporary(); }
@@ -1844,6 +1741,10 @@ struct CaptureContextInvoker : public UIThreadInvoker<ICaptureContext>
     InvokeVoidFunction(&ICaptureContext::SetEventID, exclude, selectedEventID, eventId, force);
   }
   virtual void RefreshStatus() override { InvokeVoidFunction(&ICaptureContext::RefreshStatus); }
+  void CancelReplayBackgroundWork() override
+  {
+    InvokeVoidFunction(&ICaptureContext::CancelReplayBackgroundWork);
+  }
   virtual bool IsResourceReplaced(ResourceId id) override
   {
     return InvokeRetFunction<bool>(&ICaptureContext::IsResourceReplaced, id);
@@ -2172,6 +2073,55 @@ struct CaptureContextInvoker : public UIThreadInvoker<ICaptureContext>
                              float percentage = 0.5f) override
   {
     InvokeVoidFunction(&ICaptureContext::AddDockWindow, newWindow, ref, refWindow, percentage);
+  }
+
+  ResultDetails LoadCaptureForReplayRecovery(const rdcstr &captureFile, const ReplayOptions &opts,
+                                             const rdcstr &origFilename) override
+  {
+    return InvokeRetFunction<ResultDetails>(&ICaptureContext::LoadCaptureForReplayRecovery,
+                                            captureFile, opts, origFilename);
+  }
+
+  void ScrubToEvent(uint32_t eventId) override
+  {
+    InvokeVoidFunction(&ICaptureContext::ScrubToEvent, eventId);
+  }
+
+  void EndScrub() override { InvokeVoidFunction(&ICaptureContext::EndScrub); }
+
+  bool IsScrubbing() override { return InvokeRetFunction<bool>(&ICaptureContext::IsScrubbing); }
+
+  void RefreshReplayStatus(uint32_t expectedEventId, uint64_t expectedBufferGeneration,
+                           std::function<void(bool)> completed) override
+  {
+    InvokeVoidFunction(&ICaptureContext::RefreshReplayStatus, expectedEventId,
+                       expectedBufferGeneration, completed);
+  }
+
+  bool RegisterCBufferDebugDisplaySource(const rdcstr &ownerToken, ResourceId original,
+                                         ResourceId replacement, const rdcstr &sourceRawSha256,
+                                         const rdcstr &activeRawSha256, ShaderStage stage,
+                                         uint64_t mutationGeneration,
+                                         const rdcarray<ConstantBlock> &sourceBlocks,
+                                         const rdcarray<ConstantBlock> &activeBlocks) override
+  {
+    return InvokeRetFunction<bool>(&ICaptureContext::RegisterCBufferDebugDisplaySource, ownerToken,
+                                   original, replacement, sourceRawSha256, activeRawSha256, stage,
+                                   mutationGeneration, sourceBlocks, activeBlocks);
+  }
+
+  void UnregisterCBufferDebugDisplaySource(const rdcstr &ownerToken) override
+  {
+    InvokeVoidFunction(&ICaptureContext::UnregisterCBufferDebugDisplaySource, ownerToken);
+  }
+
+  CBufferDebugDisplaySource GetCBufferDebugDisplaySource(ResourceId original, ShaderStage stage,
+                                                         const rdcstr &activeRawSha256,
+                                                         const ConstantBlock &activeBlock) override
+  {
+    return InvokeRetFunction<CBufferDebugDisplaySource>(
+        &ICaptureContext::GetCBufferDebugDisplaySource, original, stage, activeRawSha256,
+        activeBlock);
   }
 };
 
